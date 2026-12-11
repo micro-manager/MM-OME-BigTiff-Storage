@@ -163,10 +163,15 @@ public final class TiffPixelCodec {
          int total = 0;
          while (total < rawLength && !inflater.finished()) {
             int n = inflater.inflate(out, total, rawLength - total);
-            if (n == 0 && inflater.needsInput()) {
+            if (n == 0 && (inflater.needsInput() || inflater.needsDictionary())) {
                break;
             }
             total += n;
+         }
+         if (total < rawLength) {
+            // Returning the zero-padded remainder would show corrupt data as black pixels.
+            throw new IllegalStateException("Truncated Deflate strip: got " + total + " of "
+                  + rawLength + " bytes");
          }
       } catch (DataFormatException e) {
          throw new IllegalStateException("Corrupt Deflate strip", e);

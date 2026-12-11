@@ -63,8 +63,19 @@ public final class TiffPyramidWriter implements AutoCloseable {
    // Private per-image metadata tag (a JSON string). Deliberately NOT NDTiffStorage's 51123,
    // whose value makes readers (e.g. tifffile) probe for the unrelated NDTiff file header.
    private static final int TAG_MM_METADATA = 65000;
+   // Private tag holding the plane's serialized axes (the storage's axes key), so a plane can be
+   // identified from its own IFD when the file was never finalized and has no OME-XML.
+   private static final int TAG_MM_AXES = 65001;
+
+   /**
+    * Largest raw (uncompressed) full-resolution plane, in bytes, that can be written as a single
+    * strip: the plane and its pyramid are laid out in one buffer, which must stay under 2 GiB.
+    * Larger planes need the tiled layout ({@link TiledTiffWriter}).
+    */
+   public static final long MAX_PLANE_BYTES = 1_500_000_000L;
 
    private static final int IFD_ENTRY_BYTES = 20;
+   private static final int INLINE_VALUE_BYTES = 8; // size of a BigTIFF entry's value field
    private static final int HEADER_BYTES = 16;
 
    private final Path file;
@@ -73,7 +84,8 @@ public final class TiffPyramidWriter implements AutoCloseable {
    private final int numLevels;
    private final Compression compression;
    private final byte[] softwareBytes;
-   private final double pixelsPerCm; // level-0 resolution for the X/Y resolution tags
+   private final double pixelsPerCmX; // level-0 resolution for the X/Y resolution tags;
+   private final double pixelsPerCmY; // 0 = pixel size unknown
 
    private final RandomAccessFile raf;
    private final FileChannel channel;
@@ -84,15 +96,27 @@ public final class TiffPyramidWriter implements AutoCloseable {
    private long imageDescEntryLoc = -1;   // on-disk location of the first IFD's ImageDescription entry
    private boolean finished;
 
+   /** Create a writer for square pixels of {@code pixelSizeUm} micrometres (&lt;= 0: unknown). */
    public TiffPyramidWriter(Path file, PixelType type, int numLevels, Compression compression,
                             ByteOrder order, double pixelSizeUm) throws IOException {
+      this(file, type, numLevels, compression, order, pixelSizeUm, pixelSizeUm);
+   }
+
+   /**
+    * @param pixelSizeXUm pixel width in micrometres, or &lt;= 0 if unknown
+    * @param pixelSizeYUm pixel height in micrometres, or &lt;= 0 if unknown
+    */
+   public TiffPyramidWriter(Path file, PixelType type, int numLevels, Compression compression,
+                            ByteOrder order, double pixelSizeXUm, double pixelSizeYUm)
+         throws IOException {
       this.file = file;
       this.type = type;
       this.numLevels = Math.max(1, numLevels);
       this.compression = compression == null ? Compression.NONE : compression;
       this.order = order == null ? ByteOrder.LITTLE_ENDIAN : order;
       this.softwareBytes = asciiz(Version.SOFTWARE);
-      this.pixelsPerCm = pixelSizeUm > 0 ? 1.0e4 / pixelSizeUm : 1.0e4;
+      this.pixelsPerCmX = TiffUtil.pixelsPerCm(pixelSizeXUm);
+      this.pixelsPerCmY = TiffUtil.pixelsPerCm(pixelSizeYUm);
       this.raf = new RandomAccessFile(file.toFile(), "rw");
       this.raf.setLength(0);
       this.channel = raf.getChannel();
@@ -119,10 +143,31 @@ public final class TiffPyramidWriter implements AutoCloseable {
     * @param metadataJson per-image metadata JSON (may be null); embedded in a private tag
     * @return the on-disk location of every level's strip
     */
+   public PlaneLocation writePlane(Object level0Pixels, int width0, int height0,
+                                   String metadataJson) throws IOException {
+      return writePlane(level0Pixels, width0, height0, metadataJson, null);
+   }
+
+   /**
+    * Append one full plane and all of its pyramid levels.
+    *
+    * @param level0Pixels full-resolution primitive pixel array
+    * @param width0       full-resolution width
+    * @param height0      full-resolution height
+    * @param metadataJson per-image metadata JSON (may be null); embedded in a private tag
+    * @param axesKey      the plane's serialized axes (may be null); embedded in a private tag so
+    *                     the plane can be identified if the file is never finalized
+    * @return the on-disk location of every level's strip
+    */
    public synchronized PlaneLocation writePlane(Object level0Pixels, int width0, int height0,
-                                                String metadataJson) throws IOException {
+                                                String metadataJson, String axesKey)
+         throws IOException {
       if (finished) {
          throw new IllegalStateException("Writer already finished: " + file);
+      }
+      if ((long) width0 * height0 * type.bytesPerPixelPacked() > MAX_PLANE_BYTES) {
+         throw new IllegalArgumentException("Plane of " + width0 + "x" + height0
+               + " pixels is too large to write as a single strip; use the tiled layout.");
       }
       if (!headerWritten) {
          writeHeader();
@@ -150,10 +195,11 @@ public final class TiffPyramidWriter implements AutoCloseable {
 
       final boolean firstPlane = !headerPatchedFirstIfd();
       final byte[] metaBytes = metadataJson == null ? null : asciiz(metadataJson);
+      final byte[] axesBytes = axesKey == null ? null : asciiz(axesKey);
 
       // ---- Pass 1: lay out the unit, computing every offset relative to base = writePos ----
       final long base = writePos;
-      int n0 = level0EntryCount(firstPlane, metaBytes != null);
+      int n0 = level0EntryCount(firstPlane, metaBytes != null, axesBytes != null);
       long i0size = ifdBytes(n0);
 
       long pos = base;
@@ -161,10 +207,17 @@ public final class TiffPyramidWriter implements AutoCloseable {
       pos += i0size;
       long softwareOff = pos;
       pos += pad2(softwareBytes.length);
+      // Strings that fit an entry's 8-byte value field are stored inline (as TIFF requires),
+      // so only longer ones get space here.
       long metaOff = -1;
-      if (metaBytes != null) {
+      if (metaBytes != null && metaBytes.length > INLINE_VALUE_BYTES) {
          metaOff = pos;
          pos += pad2(metaBytes.length);
+      }
+      long axesOff = -1;
+      if (axesBytes != null && axesBytes.length > INLINE_VALUE_BYTES) {
+         axesOff = pos;
+         pos += pad2(axesBytes.length);
       }
       long subArrayOff = -1;
       if (numLevels - 1 >= 2) {
@@ -184,16 +237,24 @@ public final class TiffPyramidWriter implements AutoCloseable {
       }
       long unitEnd = pos;
 
+      if (unitEnd - base > Integer.MAX_VALUE) {
+         throw new IOException("Plane and pyramid need " + (unitEnd - base)
+               + " bytes, more than fits one write; use the tiled layout.");
+      }
+
       // ---- Pass 2: fill the buffer ----
       ByteBuffer buf = ByteBuffer.allocate((int) (unitEnd - base)).order(order);
 
       long imageDescEntryAbs = writeLevel0Ifd(buf, (int) (level0IfdOff - base), n0, firstPlane,
             w[0], h[0], stripOff[0], strip[0].length, softwareOff, metaOff, metaBytes,
-            subArrayOff, subIfdOff, base);
+            axesOff, axesBytes, subArrayOff, subIfdOff, base);
 
       putBytes(buf, (int) (softwareOff - base), softwareBytes);
-      if (metaBytes != null) {
+      if (metaOff >= 0) {
          putBytes(buf, (int) (metaOff - base), metaBytes);
+      }
+      if (axesOff >= 0) {
+         putBytes(buf, (int) (axesOff - base), axesBytes);
       }
       if (subArrayOff >= 0) {
          int p = (int) (subArrayOff - base);
@@ -245,15 +306,7 @@ public final class TiffPyramidWriter implements AutoCloseable {
    /** Read one level's pixels from an already-written plane. Thread-safe with concurrent writes. */
    public Object readLevel(PlaneLocation loc, int level) throws IOException {
       int numPixels = loc.width[level] * loc.height[level];
-      ByteBuffer bb = ByteBuffer.allocate((int) loc.byteCount[level]);
-      long off = loc.offset[level];
-      while (bb.hasRemaining()) {
-         int n = channel.read(bb, off + bb.position());
-         if (n < 0) {
-            break;
-         }
-      }
-      byte[] onDisk = bb.array();
+      byte[] onDisk = TiffUtil.readFully(channel, loc.offset[level], loc.byteCount[level]);
       byte[] raw = compression == Compression.DEFLATE
             ? TiffPixelCodec.inflate(onDisk, TiffPixelCodec.rawByteCount(type, numPixels))
             : onDisk;
@@ -312,7 +365,7 @@ public final class TiffPyramidWriter implements AutoCloseable {
 
    private static final int SUB_IFD_ENTRIES = 14;
 
-   private int level0EntryCount(boolean firstPlane, boolean hasMeta) {
+   private int level0EntryCount(boolean firstPlane, boolean hasMeta, boolean hasAxes) {
       // Base grayscale entries: 254,256,257,258,259,262,273,277,278,279,282,283,296,305,339.
       int n = 15;
       if (firstPlane) {
@@ -324,6 +377,9 @@ public final class TiffPyramidWriter implements AutoCloseable {
       if (hasMeta) {
          n += 1; // MM metadata
       }
+      if (hasAxes) {
+         n += 1; // MM axes key
+      }
       return n;
    }
 
@@ -334,6 +390,7 @@ public final class TiffPyramidWriter implements AutoCloseable {
    private long writeLevel0Ifd(ByteBuffer buf, int at, int n0, boolean firstPlane,
                                int w, int h, long stripOffset, int stripBytes,
                                long softwareOff, long metaOff, byte[] metaBytes,
+                               long axesOff, byte[] axesBytes,
                                long subArrayOff, long[] subIfdOff, long base) {
       buf.putLong(at, n0);
       int e = at + 8;
@@ -353,9 +410,9 @@ public final class TiffPyramidWriter implements AutoCloseable {
       e = entryShort(buf, e, TAG_SAMPLES_PER_PIXEL, type.samplesPerPixel());
       e = entryLong(buf, e, TAG_ROWS_PER_STRIP, h);
       e = entryLong8(buf, e, TAG_STRIP_BYTE_COUNTS, TYPE_LONG8, stripBytes);
-      e = entryRational(buf, e, TAG_X_RESOLUTION, resNumerator(0), 1);
-      e = entryRational(buf, e, TAG_Y_RESOLUTION, resNumerator(0), 1);
-      e = entryShort(buf, e, TAG_RESOLUTION_UNIT, 3);
+      e = entryResolution(buf, e, TAG_X_RESOLUTION, pixelsPerCmX, 0);
+      e = entryResolution(buf, e, TAG_Y_RESOLUTION, pixelsPerCmY, 0);
+      e = entryShort(buf, e, TAG_RESOLUTION_UNIT, resolutionUnit());
       e = entryOffset(buf, e, TAG_SOFTWARE, TYPE_ASCII, softwareBytes.length, softwareOff);
       if (numLevels > 1) {
          int subCount = numLevels - 1;
@@ -367,7 +424,10 @@ public final class TiffPyramidWriter implements AutoCloseable {
       }
       e = entrySampleFormat(buf, e);
       if (metaBytes != null) {
-         e = entryOffset(buf, e, TAG_MM_METADATA, TYPE_ASCII, metaBytes.length, metaOff);
+         e = entryAscii(buf, e, TAG_MM_METADATA, metaBytes, metaOff);
+      }
+      if (axesBytes != null) {
+         e = entryAscii(buf, e, TAG_MM_AXES, axesBytes, axesOff);
       }
       buf.putLong(e, 0L); // next-IFD offset (patched when the following plane is written)
       return imageDescAbs;
@@ -387,16 +447,26 @@ public final class TiffPyramidWriter implements AutoCloseable {
       e = entryShort(buf, e, TAG_SAMPLES_PER_PIXEL, type.samplesPerPixel());
       e = entryLong(buf, e, TAG_ROWS_PER_STRIP, h);
       e = entryLong8(buf, e, TAG_STRIP_BYTE_COUNTS, TYPE_LONG8, stripBytes);
-      e = entryRational(buf, e, TAG_X_RESOLUTION, resNumerator(level), 1);
-      e = entryRational(buf, e, TAG_Y_RESOLUTION, resNumerator(level), 1);
-      e = entryShort(buf, e, TAG_RESOLUTION_UNIT, 3);
+      e = entryResolution(buf, e, TAG_X_RESOLUTION, pixelsPerCmX, level);
+      e = entryResolution(buf, e, TAG_Y_RESOLUTION, pixelsPerCmY, level);
+      e = entryShort(buf, e, TAG_RESOLUTION_UNIT, resolutionUnit());
       e = entrySampleFormat(buf, e);
       buf.putLong(e, 0L); // SubIFDs are not chained
    }
 
-   private long resNumerator(int level) {
-      long n = Math.round(pixelsPerCm / Math.pow(2, level));
-      return n <= 0 ? 1 : n;
+   /** Both axes must be calibrated for the resolution tags to carry a physical unit. */
+   private boolean calibrated() {
+      return pixelsPerCmX > 0 && pixelsPerCmY > 0;
+   }
+
+   private int entryResolution(ByteBuffer buf, int at, int tag, double pixelsPerCm, int level) {
+      long[] r = TiffUtil.resolution(calibrated() ? pixelsPerCm : 0, level);
+      return entryRational(buf, at, tag, r[0], r[1]);
+   }
+
+   /** TIFF ResolutionUnit: 3 = centimetre, 1 = no absolute unit (pixel size not known). */
+   private int resolutionUnit() {
+      return calibrated() ? 3 : 1;
    }
 
    // -------------------------------------------------------------------------
@@ -455,6 +525,19 @@ public final class TiffPyramidWriter implements AutoCloseable {
       int v = entryHeader(buf, at, tag, TYPE_RATIONAL, 1);
       buf.putInt(v, (int) num);
       buf.putInt(v + 4, (int) den);
+      return at + IFD_ENTRY_BYTES;
+   }
+
+   /**
+    * An ASCII entry: the bytes themselves if they fit the 8-byte value field (TIFF requires such
+    * values inline, and readers look for them there), otherwise the offset of the string.
+    */
+   private int entryAscii(ByteBuffer buf, int at, int tag, byte[] value, long offset) {
+      if (value.length > INLINE_VALUE_BYTES) {
+         return entryOffset(buf, at, tag, TYPE_ASCII, value.length, offset);
+      }
+      int v = entryHeader(buf, at, tag, TYPE_ASCII, value.length);
+      putBytes(buf, v, value);
       return at + IFD_ENTRY_BYTES;
    }
 

@@ -55,7 +55,9 @@ public final class OMEBigTiffStorage implements MultiresOMEBigTiffAPI {
    private static final ByteOrder BYTE_ORDER = ByteOrder.LITTLE_ENDIAN;
 
    private final Path root;
-   private final String baseName;
+   // File-name stem of the position files. Recorded in the descriptor, because the dataset
+   // folder (from which it was originally taken) can be renamed.
+   private String baseName;
    private final String uniqueAcqName;
    private final String summaryMetadataJson;
    private final OMEBigTiffStorageConfig config;
@@ -210,6 +212,16 @@ public final class OMEBigTiffStorage implements MultiresOMEBigTiffAPI {
    // Write path
    // -------------------------------------------------------------------------
 
+   /**
+    * {@inheritDoc}
+    *
+    * <p>The image is checked before it is queued: its pixel array must have the type and length
+    * implied by {@code rgb}/{@code bitDepth} and the image size, every image of a dataset must
+    * have the same size and pixel type, and its axes must be those of the dataset (declared in
+    * the config, or taken from the first image) with non-negative integer or string positions.
+    *
+    * @throws IllegalArgumentException if the image fails one of those checks
+    */
    @Override
    public Future<Void> putImage(Object pixels, String metadataJson, Map<String, Object> axes,
                                 boolean rgb, int bitDepth, int imageHeight, int imageWidth) {
@@ -221,6 +233,17 @@ public final class OMEBigTiffStorage implements MultiresOMEBigTiffAPI {
                + "write with putTile(...) instead of putImage(...).");
       }
       rethrowIfWriteFailed();
+      // Check everything that can be checked here, on the caller's thread: a bad image is then
+      // rejected before it becomes visible to readers, instead of failing later on the writer
+      // thread (or, worse, being written as a corrupt or misplaced plane).
+      final PixelType type = PixelType.of(rgb, bitDepth);
+      if ((long) imageWidth * imageHeight * type.bytesPerPixelPacked()
+            > TiffPyramidWriter.MAX_PLANE_BYTES) {
+         throw new IllegalArgumentException("A " + imageWidth + "x" + imageHeight + " image is "
+               + "too large to store as one strip; declare fullPlaneSize in the config and write "
+               + "it as tiles with putTile(...).");
+      }
+      checkPixelArray(pixels, type, imageWidth, imageHeight, "image");
       if (!layoutResolved) {
          synchronized (this) {
             if (!layoutResolved) {
@@ -228,9 +251,20 @@ public final class OMEBigTiffStorage implements MultiresOMEBigTiffAPI {
             }
          }
       }
+      if (type != pixelType) {
+         throw new IllegalArgumentException("Image pixel type " + type + " differs from the "
+               + "dataset's " + pixelType + " (set by the first image).");
+      }
+      if (imageWidth != fullWidth || imageHeight != fullHeight) {
+         throw new IllegalArgumentException("Image size " + imageWidth + "x" + imageHeight
+               + " differs from the dataset's " + fullWidth + "x" + fullHeight
+               + " (set by the first image); OME-TIFF needs one plane size per dataset.");
+      }
       final Map<String, Object> axesCopy = new LinkedHashMap<>(axes);
+      checkAxes(axesCopy);
       final String axesKey = AxesKey.serialize(axesCopy);
-      final int posIndex = posIndexOf(axesCopy);
+      final int posIndex = posIndexOf(axesCopy, true);
+      final int[] zct = zctOf(axesCopy, true);
 
       // Micro-Manager delivers RGB as 4 bytes/pixel (BGRA); unpack once to the 3-byte interleaved
       // RGB layout stored on disk, so the pending-read buffer and the file agree byte-for-byte.
@@ -240,17 +274,32 @@ public final class OMEBigTiffStorage implements MultiresOMEBigTiffAPI {
 
       // Record per-image metadata in memory synchronously (readable immediately); the flushed
       // sidecar append happens on the writer thread.
+      final Pending queued = new Pending(storedPixels, imageWidth, imageHeight);
       perImageMeta.put(axesKey, metadataJson);
-      pending.put(axesKey, new Pending(storedPixels, imageWidth, imageHeight));
+      pending.put(axesKey, queued);
 
       return submitWrite(() -> {
-         TiffPyramidWriter writer = writerFor(posIndex);
-         PlaneLocation loc = writer.writePlane(storedPixels, imageWidth, imageHeight, metadataJson);
-         planeIndex.computeIfAbsent(posIndex, k -> new ConcurrentHashMap<>()).put(axesKey, loc);
-         recordPlaneMapping(posIndex, axesCopy);
-         perImageMeta.append(axesCopy, metadataJson);
-         appendedMeta.add(axesKey);
-         pending.remove(axesKey);
+         try {
+            failIfEarlierWriteFailed();
+            // Built first: invalid metadata JSON must fail before the plane reaches the file.
+            String sidecarLine = perImageMeta.formatLine(axesCopy, metadataJson);
+            TiffPyramidWriter writer = writerFor(posIndex);
+            PlaneLocation loc = writer.writePlane(storedPixels, imageWidth, imageHeight,
+                  metadataJson, axesKey);
+            planeIndex.computeIfAbsent(posIndex, k -> new ConcurrentHashMap<>()).put(axesKey, loc);
+            recordPlaneMapping(posIndex, zct);
+            perImageMeta.appendLine(sidecarLine);
+            appendedMeta.add(axesKey);
+         } catch (Exception e) {
+            // The image never reached the disk: stop advertising it (unless an earlier image
+            // with the same axes did).
+            if (!appendedMeta.contains(axesKey)) {
+               perImageMeta.remove(axesKey);
+            }
+            throw e;
+         } finally {
+            pending.remove(axesKey, queued);
+         }
          return null;
       });
    }
@@ -258,16 +307,19 @@ public final class OMEBigTiffStorage implements MultiresOMEBigTiffAPI {
    /**
     * Write one tile of a plane (tiled mode only; requires a full plane size declared via
     * {@link OMEBigTiffStorageConfig#fullPlaneSize}). The tile pixel array must hold exactly
-    * {@code tileWidth*tileHeight} samples; edge tiles are zero-padded by the caller.
+    * {@code tileWidth*tileHeight} pixels; edge tiles are zero-padded by the caller.
     *
-    * @param tilePixels   primitive pixel array of length {@code tileWidth*tileHeight}
+    * @param tilePixels   primitive pixel array of {@code tileWidth*tileHeight} pixels (4 bytes
+    *                     per pixel, BGRA, for RGB)
     * @param metadataJson per-plane metadata JSON (recorded once per plane; may be null)
     * @param axes         axes identifying the plane this tile belongs to
     * @param tileCol      tile column (0-based) within the plane
     * @param tileRow      tile row (0-based) within the plane
-    * @param rgb          whether the image is RGB (unsupported)
+    * @param rgb          whether the image is 8-bit RGB
     * @param bitDepth     bits per sample (8/12/16/32)
-    * @return a future completing when the tile is durably written
+    * @return a future completing when the tile has been written
+    * @throws IllegalArgumentException if the pixel array, tile position or axes do not fit the
+    *     dataset's declared layout
     */
    public Future<Void> putTile(Object tilePixels, String metadataJson, Map<String, Object> axes,
                                int tileCol, int tileRow, boolean rgb, int bitDepth) {
@@ -279,6 +331,8 @@ public final class OMEBigTiffStorage implements MultiresOMEBigTiffAPI {
                + "the config. Use putImage for single-strip planes.");
       }
       rethrowIfWriteFailed();
+      final PixelType type = PixelType.of(rgb, bitDepth);
+      checkPixelArray(tilePixels, type, tileWidthOrDefault(), tileHeightOrDefault(), "tile");
       if (!layoutResolved) {
          synchronized (this) {
             if (!layoutResolved) {
@@ -286,10 +340,28 @@ public final class OMEBigTiffStorage implements MultiresOMEBigTiffAPI {
             }
          }
       }
+      if (type != pixelType) {
+         throw new IllegalArgumentException("Tile pixel type " + type + " differs from the "
+               + "dataset's " + pixelType + " (set by the first tile).");
+      }
+      long tilesAcross = (canvasWidth + tileWidth - 1) / tileWidth;
+      long tilesDown = (canvasHeight + tileHeight - 1) / tileHeight;
+      if (tileCol < 0 || tileCol >= tilesAcross || tileRow < 0 || tileRow >= tilesDown) {
+         throw new IllegalArgumentException("Tile (" + tileCol + "," + tileRow + ") is outside the "
+               + tilesAcross + "x" + tilesDown + " tile grid of the " + canvasWidth + "x"
+               + canvasHeight + " plane.");
+      }
       final Map<String, Object> axesCopy = new LinkedHashMap<>(axes);
+      checkAxes(axesCopy);
       final String axesKey = AxesKey.serialize(axesCopy);
-      final int posIndex = posIndexOf(axesCopy);
-      final int plane = planeIndexOf(axesCopy);
+      final int posIndex = posIndexOf(axesCopy, true);
+      final int[] zct = zctOf(axesCopy, true);
+      if (zct[0] >= declZ || zct[1] >= declC || zct[2] >= declT) {
+         throw new IllegalArgumentException("Axes " + axesCopy + " are outside the declared plane "
+               + "grid (Z=" + declZ + ", C=" + declC + ", T=" + declT + "); tiled mode "
+               + "preallocates the planes from the axis counts in the config.");
+      }
+      final int plane = planeOf(zct);
       perImageMeta.put(axesKey, metadataJson);
       final boolean firstForPlane = appendedMeta.add(axesKey);
       final String tileKey = tileKey(posIndex, plane, tileCol, tileRow);
@@ -308,13 +380,107 @@ public final class OMEBigTiffStorage implements MultiresOMEBigTiffAPI {
       }
 
       return submitWrite(() -> {
-         writer.writeTile(plane, 0, tileCol, tileRow, storedTile);
-         pendingTiles.remove(tileKey);
-         if (firstForPlane) {
-            perImageMeta.append(axesCopy, metadataJson);
+         try {
+            failIfEarlierWriteFailed();
+            String sidecarLine = firstForPlane
+                  ? perImageMeta.formatLine(axesCopy, metadataJson) : null;
+            writer.writeTile(plane, 0, tileCol, tileRow, storedTile);
+            if (sidecarLine != null) {
+               perImageMeta.appendLine(sidecarLine);
+            }
+         } finally {
+            pendingTiles.remove(tileKey, storedTile);
          }
          return null;
       });
+   }
+
+   /** The pixel array must be the primitive type, and exactly the length, the image implies. */
+   private static void checkPixelArray(Object pixels, PixelType type, int width, int height,
+                                       String what) {
+      if (width <= 0 || height <= 0) {
+         throw new IllegalArgumentException("Invalid " + what + " size " + width + "x" + height);
+      }
+      // RGB arrives as Micro-Manager's 4 bytes per pixel (BGRA).
+      long expected = (long) width * height * (type.isRgb() ? 4 : 1);
+      long actual;
+      String expectedType;
+      switch (type) {
+         case GRAY16:
+            expectedType = "short[]";
+            actual = pixels instanceof short[] ? ((short[]) pixels).length : -1;
+            break;
+         case GRAY32:
+            expectedType = "float[]";
+            actual = pixels instanceof float[] ? ((float[]) pixels).length : -1;
+            break;
+         default:
+            expectedType = "byte[]";
+            actual = pixels instanceof byte[] ? ((byte[]) pixels).length : -1;
+            break;
+      }
+      if (actual < 0) {
+         throw new IllegalArgumentException("A " + type + " " + what + " needs a " + expectedType
+               + " pixel array, got "
+               + (pixels == null ? "null" : pixels.getClass().getSimpleName()));
+      }
+      if (actual != expected) {
+         throw new IllegalArgumentException("A " + width + "x" + height + " " + type + " " + what
+               + " needs a pixel array of length " + expected + ", got " + actual);
+      }
+   }
+
+   /**
+    * Every axis of an image must be one the dataset knows, with a position OME-TIFF can address.
+    * An unknown axis would otherwise be ignored, silently mapping two different images onto the
+    * same plane.
+    */
+   private void checkAxes(Map<String, Object> axes) {
+      for (Map.Entry<String, Object> e : axes.entrySet()) {
+         String name = e.getKey();
+         if (name.equals(config.getPositionAxis())) {
+            if (!multiPosition) {
+               throw new IllegalArgumentException("Axes " + axes + " carry the position axis '"
+                     + name + "', but this dataset was started without one. Declare it in the "
+                     + "config, or give every image (including the first) a position.");
+            }
+         } else if (!isDatasetAxis(name)) {
+            throw new IllegalArgumentException("Axis '" + name + "' in " + axes + " is not one of "
+                  + "this dataset's axes " + datasetAxisNames() + ". Declare all axes in the "
+                  + "config, or include them all in the first image.");
+         }
+         Object v = e.getValue();
+         boolean integer = v instanceof Integer || v instanceof Long || v instanceof Short
+               || v instanceof Byte;
+         if (integer) {
+            long l = ((Number) v).longValue();
+            if (l < 0 || l > Integer.MAX_VALUE) {
+               throw new IllegalArgumentException("Axis '" + name + "' has position " + l
+                     + "; OME-TIFF planes are addressed by non-negative indices.");
+            }
+         } else if (!(v instanceof String)) {
+            throw new IllegalArgumentException("Axis '" + name + "' has a position of type "
+                  + (v == null ? "null" : v.getClass().getSimpleName())
+                  + "; use a non-negative integer or a string.");
+         }
+      }
+   }
+
+   private boolean isDatasetAxis(String name) {
+      for (AxisInfo a : nonSpatialAxes) {
+         if (a.getName().equals(name)) {
+            return true;
+         }
+      }
+      return false;
+   }
+
+   private List<String> datasetAxisNames() {
+      List<String> names = new ArrayList<>();
+      for (AxisInfo a : nonSpatialAxes) {
+         names.add(a.getName());
+      }
+      return names;
    }
 
    private static String tileKey(int posIndex, int plane, int tileCol, int tileRow) {
@@ -336,7 +502,7 @@ public final class OMEBigTiffStorage implements MultiresOMEBigTiffAPI {
       }
       Path file = root.resolve(fileNameForPosition(posIndex));
       w = new TiffPyramidWriter(file, pixelType, numResLevels, config.getCompression(),
-            BYTE_ORDER, config.getPixelSizeX());
+            BYTE_ORDER, pixelSizeUm(config.getPixelSizeX()), pixelSizeUm(config.getPixelSizeY()));
       writers.put(posIndex, w);
       planeEntries.put(posIndex, new ArrayList<>());
       zctSizeByPos.put(posIndex, new int[]{1, 1, 1});
@@ -351,20 +517,46 @@ public final class OMEBigTiffStorage implements MultiresOMEBigTiffAPI {
       Path file = root.resolve(fileNameForPosition(posIndex));
       int numPlanes = declZ * declC * declT;
       w = new TiledTiffWriter(file, pixelType, canvasWidth, canvasHeight, tileWidth, tileHeight,
-            numResLevels, numPlanes, config.getCompression(), BYTE_ORDER, config.getPixelSizeX());
+            numResLevels, numPlanes, config.getCompression(), BYTE_ORDER,
+            pixelSizeUm(config.getPixelSizeX()), pixelSizeUm(config.getPixelSizeY()));
       tiledWriters.put(posIndex, w);
       return w;
    }
 
-   /** IFD/plane index of a plane within its position file (XYZCT order, Z fastest). */
-   private int planeIndexOf(Map<String, Object> axes) {
-      int[] zct = zctOf(axes);
+   /**
+    * A pixel size from the config in micrometres for the TIFF resolution tags, or 0 when none
+    * was set or its unit is not one that can be converted.
+    */
+   private double pixelSizeUm(double size) {
+      if (!config.isPixelSizeSet() || !(size > 0) || config.getSpatialUnit() == null) {
+         return 0;
+      }
+      switch (config.getSpatialUnit().toLowerCase()) {
+         case "micrometer": case "micrometre": case "micron": case "um": case "µm":
+            return size;
+         case "nanometer": case "nanometre": case "nm":
+            return size * 1.0e-3;
+         case "millimeter": case "millimetre": case "mm":
+            return size * 1.0e3;
+         default:
+            return 0;
+      }
+   }
+
+   /**
+    * IFD/plane index of a (z,c,t) coordinate within a tiled position file (XYZCT order, Z
+    * fastest), or -1 if the coordinate is not in the declared plane grid.
+    */
+   private int planeOf(int[] zct) {
+      if (zct[0] < 0 || zct[1] < 0 || zct[2] < 0
+            || zct[0] >= declZ || zct[1] >= declC || zct[2] >= declT) {
+         return -1;
+      }
       return (zct[2] * declC + zct[1]) * declZ + zct[0];
    }
 
    /** Record a plane's (z,c,t) → IFD-index mapping and update the position's Z/C/T sizes. */
-   private void recordPlaneMapping(int posIndex, Map<String, Object> axes) {
-      int[] zct = zctOf(axes);
+   private void recordPlaneMapping(int posIndex, int[] zct) {
       List<OmeXmlBuilder.PlaneEntry> entries = planeEntries.get(posIndex);
       int ifd = entries.size();
       entries.add(new OmeXmlBuilder.PlaneEntry(ifd, zct[0], zct[1], zct[2]));
@@ -458,7 +650,10 @@ public final class OMEBigTiffStorage implements MultiresOMEBigTiffAPI {
             if (!perImageMeta.has(axesKey)) {
                return null;
             }
-            final int plane = planeIndexOf(axes);
+            final int plane = planeOf(zctOf(axes, false));
+            if (plane < 0) {
+               return null;
+            }
             // Serve level-0 tiles still in the write queue from the pending buffer, so a tile is
             // readable the instant it is queued; committed tiles and all pyramid levels come from
             // the file.
@@ -480,8 +675,7 @@ public final class OMEBigTiffStorage implements MultiresOMEBigTiffAPI {
             if (loc == null || !loc.tiled || level >= loc.numLevels()) {
                return null;
             }
-            return r.readRegion(loc, level, x, y, w, h,
-                  config.getCompression() == Compression.DEFLATE);
+            return r.readRegion(loc, level, x, y, w, h);
          }
          return null;
       } catch (IOException e) {
@@ -545,7 +739,7 @@ public final class OMEBigTiffStorage implements MultiresOMEBigTiffAPI {
          }
          TiffPyramidReader r = readers.get(posIndex);
          if (r != null) {
-            return r.readLevel(loc, level, config.getCompression() == Compression.DEFLATE);
+            return r.readLevel(loc, level);
          }
          return null;
       } catch (IOException e) {
@@ -819,7 +1013,9 @@ public final class OMEBigTiffStorage implements MultiresOMEBigTiffAPI {
          try {
             return task.call();
          } catch (Exception e) {
-            writingException = e;
+            if (writingException == null) {
+               writingException = e; // keep the first failure; later ones are consequences
+            }
             throw e;
          }
       });
@@ -839,6 +1035,17 @@ public final class OMEBigTiffStorage implements MultiresOMEBigTiffAPI {
       return ft;
    }
 
+   /**
+    * Called at the start of every queued write: once a write has failed, the ones queued behind
+    * it are abandoned rather than appended after a gap. (Finalizing still runs.)
+    */
+   private void failIfEarlierWriteFailed() {
+      Exception earlier = writingException;
+      if (earlier != null) {
+         throw new IllegalStateException("Not written: an earlier write failed", earlier);
+      }
+   }
+
    private void rethrowIfWriteFailed() {
       if (writingException != null) {
          throw new RuntimeException("A previous write failed", writingException);
@@ -853,7 +1060,7 @@ public final class OMEBigTiffStorage implements MultiresOMEBigTiffAPI {
                               int width, int height) {
       this.pixelType = PixelType.of(rgb, bitDepth);
       this.bitDepth = bitDepth > 0 ? bitDepth : this.pixelType.bitDepth();
-      this.multiPosition = axes.containsKey(config.getPositionAxis());
+      this.multiPosition = axes.containsKey(config.getPositionAxis()) || configDeclaresPosition();
       this.nonSpatialAxes = resolveAxes(axes);
       validateDimensions(nonSpatialAxes);
       this.tiled = config.isTiled();
@@ -899,6 +1106,17 @@ public final class OMEBigTiffStorage implements MultiresOMEBigTiffAPI {
       this.declZ = z;
       this.declC = c;
       this.declT = t;
+   }
+
+   /** Whether the config lists the position axis, making the dataset multi-position up front. */
+   private boolean configDeclaresPosition() {
+      for (AxisInfo a : config.getAxes()) {
+         if (a.getType() == DimensionType.POSITION
+               || a.getName().equals(config.getPositionAxis())) {
+            return true;
+         }
+      }
+      return false;
    }
 
    private List<AxisInfo> resolveAxes(Map<String, Object> firstAxes) {
@@ -975,39 +1193,62 @@ public final class OMEBigTiffStorage implements MultiresOMEBigTiffAPI {
    /**
     * Integer position of an axis value: numbers directly, strings via the per-axis
     * first-appearance index (OME-TIFF addresses planes by integer coordinates).
+    *
+    * @param assign whether a string value not seen before is given the next index (writing and
+    *               loading) or reported as -1 (reading: asking about an image must not change
+    *               the index)
     */
-   private int axisIndexOf(Map<String, Object> axes, String axis, int dflt) {
+   private int axisIndexOf(Map<String, Object> axes, String axis, int dflt, boolean assign) {
       Object v = axes.get(axis);
       if (v instanceof Number) {
          return ((Number) v).intValue();
       }
       if (v instanceof String) {
-         return valueIndex(axis, (String) v);
+         return valueIndex(axis, (String) v, assign);
       }
       return dflt;
    }
 
-   /** Dense index of a string axis value, assigned in order of first appearance. */
-   private int valueIndex(String axis, String value) {
-      Map<String, Integer> byValue =
-            axisValueIndex.computeIfAbsent(axis, k -> new LinkedHashMap<>());
+   /**
+    * Dense index of a string axis value, assigned in order of first appearance; -1 if the value
+    * is unknown and {@code assign} is false.
+    */
+   private int valueIndex(String axis, String value, boolean assign) {
+      Map<String, Integer> byValue = assign
+            ? axisValueIndex.computeIfAbsent(axis, k -> new LinkedHashMap<>())
+            : axisValueIndex.get(axis);
+      if (byValue == null) {
+         return -1;
+      }
+      int index;
+      boolean added = false;
       synchronized (byValue) {
          Integer i = byValue.get(value);
          if (i == null) {
+            if (!assign) {
+               return -1;
+            }
             i = byValue.size();
             byValue.put(value, i);
+            added = true;
          }
-         return i;
+         index = i;
       }
+      // Persist a new value at once (outside the lock: writeDescriptor takes it again), so the
+      // descriptor of an interrupted acquisition still maps every string value to its index.
+      if (added && !readOnly && layoutResolved) {
+         writeDescriptor();
+      }
+      return index;
    }
 
    /** Map an axes map to its (z,c,t) coordinate using the resolved axis types. */
-   private int[] zctOf(Map<String, Object> axes) {
+   private int[] zctOf(Map<String, Object> axes, boolean assign) {
       int z = 0;
       int c = 0;
       int t = 0;
       for (AxisInfo a : nonSpatialAxes) {
-         int v = axisIndexOf(axes, a.getName(), 0);
+         int v = axisIndexOf(axes, a.getName(), 0, assign);
          String dim = a.getType().omeDimension();
          if ("Z".equals(dim)) {
             z = v;
@@ -1071,7 +1312,9 @@ public final class OMEBigTiffStorage implements MultiresOMEBigTiffAPI {
          entries = planeEntries.getOrDefault(posIndex, new ArrayList<>());
       }
       return OmeXmlBuilder.build(imageName, pixelType, bitDepth, planeW, planeH,
-            sizeZ, sizeC, sizeT, config.getPixelSizeX(), config.getPixelSizeY(),
+            sizeZ, sizeC, sizeT,
+            config.isPixelSizeSet() ? config.getPixelSizeX() : 0,
+            config.isPixelSizeSet() ? config.getPixelSizeY() : 0,
             config.getSpatialUnit(), channels, entries);
    }
 
@@ -1104,6 +1347,7 @@ public final class OMEBigTiffStorage implements MultiresOMEBigTiffAPI {
       Map<String, Object> d = new LinkedHashMap<>();
       d.put("formatMajor", Version.MAJOR);
       d.put("formatMinor", Version.MINOR);
+      d.put("baseName", baseName);
       d.put("positionAxis", config.getPositionAxis());
       d.put("multiPosition", multiPosition);
       d.put("byteOrder", "LITTLE_ENDIAN");
@@ -1125,8 +1369,10 @@ public final class OMEBigTiffStorage implements MultiresOMEBigTiffAPI {
          d.put("sizeC", declC);
          d.put("sizeT", declT);
       }
-      d.put("pixelSizeY", config.getPixelSizeY());
-      d.put("pixelSizeX", config.getPixelSizeX());
+      if (config.isPixelSizeSet()) {
+         d.put("pixelSizeY", config.getPixelSizeY());
+         d.put("pixelSizeX", config.getPixelSizeX());
+      }
       d.put("spatialUnit", config.getSpatialUnit());
       List<Map<String, Object>> axesList = new ArrayList<>();
       if (nonSpatialAxes != null) {
@@ -1187,7 +1433,14 @@ public final class OMEBigTiffStorage implements MultiresOMEBigTiffAPI {
       String json = new String(Files.readAllBytes(descriptor), StandardCharsets.UTF_8);
       Map<String, Object> d = JsonUtil.parseObject(json);
 
+      Object major = d.get("formatMajor");
+      if (major instanceof Number && ((Number) major).intValue() > Version.MAJOR) {
+         throw new IOException("Dataset " + root + " uses on-disk format " + major
+               + ", newer than this library reads (" + Version.MAJOR + "); update the library.");
+      }
       this.multiPosition = Boolean.TRUE.equals(d.get("multiPosition"));
+      this.baseName = d.get("baseName") != null ? String.valueOf(d.get("baseName"))
+            : discoverBaseName();
       this.numResLevels = ((Number) d.getOrDefault("numResolutionLevels", 1)).intValue();
       this.fullWidth = ((Number) d.getOrDefault("fullWidth", 0)).intValue();
       this.fullHeight = ((Number) d.getOrDefault("fullHeight", 0)).intValue();
@@ -1269,9 +1522,9 @@ public final class OMEBigTiffStorage implements MultiresOMEBigTiffAPI {
       Map<Integer, Integer> linesSeen = new HashMap<>();
       for (String axesKey : perImageMeta.loadedKeysInFileOrder()) {
          Map<String, Object> axesMap = AxesKey.deserialize(axesKey);
-         int posIndex = posIndexOf(axesMap);
+         int posIndex = posIndexOf(axesMap, true);
          int ordinal = linesSeen.merge(posIndex, 1, Integer::sum) - 1;
-         int[] zct = zctOf(axesMap);
+         int[] zct = zctOf(axesMap, true);
          TiffPyramidReader r = readerFor(posIndex);
          if (r == null) {
             complete = false; // position file missing or unreadable
@@ -1284,7 +1537,7 @@ public final class OMEBigTiffStorage implements MultiresOMEBigTiffAPI {
             complete = false;
             // Tiled files preallocate a fixed plane grid; untiled files hold one plane per
             // sidecar line of this position, in the same order.
-            loc = tiled ? r.locationByIfd(planeIndexOf(axesMap)) : r.locationByIfd(ordinal);
+            loc = tiled ? r.locationByIfd(planeOf(zct)) : r.locationByIfd(ordinal);
          }
          if (loc != null) {
             planeIndex.computeIfAbsent(posIndex, k -> new ConcurrentHashMap<>())
@@ -1292,8 +1545,93 @@ public final class OMEBigTiffStorage implements MultiresOMEBigTiffAPI {
          }
       }
 
+      // Un-finalized untiled files written since format 1.2 name each plane's axes in its own
+      // IFD, which is authoritative: it does not depend on the sidecar's line order, and it
+      // finds planes (or whole position files) the sidecar never recorded.
+      if (!tiled) {
+         for (int posIndex : positionsOnDisk()) {
+            readerFor(posIndex);
+         }
+         for (Map.Entry<Integer, TiffPyramidReader> e : readers.entrySet()) {
+            TiffPyramidReader r = e.getValue();
+            if (r.isFinalized()) {
+               continue;
+            }
+            complete = false;
+            for (int ifd = 0; ifd < r.planeCount(); ifd++) {
+               String axesKey = r.axesKeyByIfd(ifd);
+               if (axesKey == null) {
+                  continue;
+               }
+               planeIndex.computeIfAbsent(e.getKey(), k -> new ConcurrentHashMap<>())
+                     .put(axesKey, r.locationByIfd(ifd));
+               if (!perImageMeta.has(axesKey)) {
+                  perImageMeta.put(axesKey, r.metadataByIfd(ifd));
+               }
+            }
+         }
+      }
+
       this.layoutResolved = true;
       return summary;
+   }
+
+   private static final String POSITION_FILE_SUFFIX = ".ome.tif";
+
+   /** Names of the position files present in the dataset folder, sorted. */
+   private List<String> positionFileNames() throws IOException {
+      List<String> names = new ArrayList<>();
+      try (java.nio.file.DirectoryStream<Path> files =
+                 Files.newDirectoryStream(root, "*" + POSITION_FILE_SUFFIX)) {
+         for (Path f : files) {
+            names.add(f.getFileName().toString());
+         }
+      }
+      java.util.Collections.sort(names);
+      return names;
+   }
+
+   /**
+    * The file-name stem for a dataset whose descriptor does not record it (written before it
+    * did). It used to be taken from the folder name, which breaks when the folder is renamed, so
+    * prefer the stem the position files actually have.
+    */
+   private String discoverBaseName() throws IOException {
+      String fromFolder = baseName;
+      String found = null;
+      for (String name : positionFileNames()) {
+         String stem = name.substring(0, name.length() - POSITION_FILE_SUFFIX.length());
+         if (multiPosition) {
+            stem = stem.replaceFirst("_p[0-9]+$", "");
+         }
+         if (stem.equals(fromFolder)) {
+            return fromFolder;
+         }
+         if (found == null) {
+            found = stem;
+         }
+      }
+      return found != null ? found : fromFolder;
+   }
+
+   /** Position indices that have a file in the dataset folder. */
+   private List<Integer> positionsOnDisk() throws IOException {
+      List<Integer> out = new ArrayList<>();
+      for (String name : positionFileNames()) {
+         String stem = name.substring(0, name.length() - POSITION_FILE_SUFFIX.length());
+         if (!multiPosition) {
+            if (stem.equals(baseName)) {
+               out.add(0);
+            }
+         } else if (stem.startsWith(baseName + "_p")) {
+            try {
+               out.add(Integer.parseInt(stem.substring(baseName.length() + 2)));
+            } catch (NumberFormatException notAPositionFile) {
+               // some other file that happens to share the prefix
+            }
+         }
+      }
+      return out;
    }
 
    private TiffPyramidReader readerFor(int posIndex) {
@@ -1322,8 +1660,13 @@ public final class OMEBigTiffStorage implements MultiresOMEBigTiffAPI {
    // Small helpers
    // -------------------------------------------------------------------------
 
+   /** Position index for reading: -1 for a string position that was never written. */
    private int posIndexOf(Map<String, Object> axes) {
-      return multiPosition ? axisIndexOf(axes, config.getPositionAxis(), 0) : 0;
+      return posIndexOf(axes, false);
+   }
+
+   private int posIndexOf(Map<String, Object> axes, boolean assign) {
+      return multiPosition ? axisIndexOf(axes, config.getPositionAxis(), 0, assign) : 0;
    }
 
    private String fileNameForPosition(int posIndex) {

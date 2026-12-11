@@ -11,8 +11,9 @@ import java.util.concurrent.Future;
  *
  * <p>Images are addressed by an axes map ({@code axisName -> Integer|String}). Writing is
  * asynchronous on a dedicated thread; {@link #putImage} returns a {@link Future} that
- * completes when the image is durably written. Reads are served immediately from an in-memory
- * write-pending buffer and fall back to disk, so reading during acquisition is safe.
+ * completes when the image has been written to the file (handed to the operating system; the
+ * files are only forced to disk when the dataset is finished). Reads are served immediately from
+ * an in-memory write-pending buffer and fall back to disk, so reading during acquisition is safe.
  */
 public interface OMEBigTiffAPI extends AutoCloseable {
 
@@ -23,11 +24,13 @@ public interface OMEBigTiffAPI extends AutoCloseable {
     * @param pixels      primitive pixel array ({@code byte[]}, {@code short[]}, {@code float[]})
     * @param metadataJson per-image metadata as a JSON string (may be null)
     * @param axes        axis name to position (Integer or String)
-    * @param rgb         whether the image is RGB (unsupported in v1)
+    * @param rgb         whether the image is 8-bit RGB, given as 4 bytes per pixel (BGRA)
     * @param bitDepth    bits per pixel component (8/16/32)
     * @param imageHeight image height in pixels
     * @param imageWidth  image width in pixels
     * @return a future completing when the image is written
+    * @throws IllegalArgumentException if the image does not fit the dataset (pixel array type
+    *     or length, image size, pixel type, or axes)
     */
    Future<Void> putImage(Object pixels, String metadataJson, Map<String, Object> axes,
                          boolean rgb, int bitDepth, int imageHeight, int imageWidth);
