@@ -253,12 +253,13 @@ public final class TiffPyramidReader implements AutoCloseable {
       FileChannel channel = raf.getChannel();
       try {
          long fileSize = channel.size();
+         Source src = new Source(channel, fileSize);
          ByteOrder order = ByteOrder.LITTLE_ENDIAN;
          boolean bigTiff = true;
          long firstIfd = 0;
          // A file shorter than the header was created but never written to: no planes.
          if (fileSize >= 16) {
-            ByteBuffer head = read(channel, 0, 16);
+            ByteBuffer head = src.read(0, 16);
             short bo = head.getShort(0);
             if (bo != 0x4D4D && bo != 0x4949) {
                throw new IOException("Not a TIFF file: " + file);
@@ -285,14 +286,14 @@ public final class TiffPyramidReader implements AutoCloseable {
             try {
                // The private per-plane tags are only needed when there is no OME-XML; that is
                // known once the first IFD has been read.
-               ifd = readIfd(channel, ifdOff, order, bigTiff, firstIfdEntry == null || ome == null);
+               ifd = readIfd(src, ifdOff, order, bigTiff, firstIfdEntry == null || ome == null);
                if (firstIfdEntry == null) {
                   firstIfdEntry = ifd;
                   ome = tryParseOme(ifd.imageDescription);
                }
                // Reduced levels of a tiled plane only exist once the writer has finished.
                boolean withPyramid = ome != null || ifd.tileWidth == 0;
-               loc = planeFromIfd(channel, ifd, order, bigTiff, withPyramid);
+               loc = planeFromIfd(src, ifd, order, bigTiff, withPyramid);
             } catch (IOException | RuntimeException e) {
                break; // torn tail: keep the planes read so far
             }
@@ -397,14 +398,14 @@ public final class TiffPyramidReader implements AutoCloseable {
       return true;
    }
 
-   private static PlaneLocation planeFromIfd(FileChannel channel, Ifd ifd, ByteOrder order,
+   private static PlaneLocation planeFromIfd(Source src, Ifd ifd, ByteOrder order,
                                              boolean bigTiff, boolean withPyramid)
          throws IOException {
       List<Ifd> levels = new ArrayList<>();
       levels.add(ifd);
       if (withPyramid) {
          for (long subOff : ifd.subIfds) {
-            levels.add(readIfd(channel, subOff, order, bigTiff, false));
+            levels.add(readIfd(src, subOff, order, bigTiff, false));
          }
       }
       if (ifd.tileWidth > 0) {
@@ -459,18 +460,18 @@ public final class TiffPyramidReader implements AutoCloseable {
       long metaCount;
    }
 
-   private static Ifd readIfd(FileChannel channel, long off, ByteOrder order, boolean bigTiff,
+   private static Ifd readIfd(Source src, long off, ByteOrder order, boolean bigTiff,
                               boolean readPrivateTags) throws IOException {
       Ifd ifd = new Ifd();
       long numEntries;
       int entrySize;
       int headerSize;
       if (bigTiff) {
-         numEntries = read(channel, off, 8).order(order).getLong(0);
+         numEntries = src.read(off, 8).order(order).getLong(0);
          entrySize = 20;
          headerSize = 8;
       } else {
-         numEntries = read(channel, off, 2).order(order).getShort(0) & 0xFFFF;
+         numEntries = src.read(off, 2).order(order).getShort(0) & 0xFFFF;
          entrySize = 12;
          headerSize = 2;
       }
@@ -478,7 +479,7 @@ public final class TiffPyramidReader implements AutoCloseable {
          throw new IOException("Implausible IFD entry count " + numEntries + " at offset " + off);
       }
       long entriesStart = off + headerSize;
-      ByteBuffer entries = read(channel, entriesStart, numEntries * entrySize).order(order);
+      ByteBuffer entries = src.read(entriesStart, numEntries * entrySize).order(order);
       for (int i = 0; i < numEntries; i++) {
          int base = i * entrySize;
          int tag = entries.getShort(base) & 0xFFFF;
@@ -488,16 +489,16 @@ public final class TiffPyramidReader implements AutoCloseable {
          int valuePos = base + (bigTiff ? 12 : 8);
          switch (tag) {
             case 256:
-               ifd.width = readScalar(channel, entries, valuePos, type, order, bigTiff);
+               ifd.width = readScalar(src, entries, valuePos, type, order, bigTiff);
                break;
             case 257:
-               ifd.height = readScalar(channel, entries, valuePos, type, order, bigTiff);
+               ifd.height = readScalar(src, entries, valuePos, type, order, bigTiff);
                break;
             case 258: // first value only; inline for up to 4 SHORTs (BigTIFF) / 2 (classic)
                ifd.bitsPerSample = entries.getShort(valuePos) & 0xFFFF;
                break;
             case 259:
-               ifd.compression = (int) readScalar(channel, entries, valuePos, type, order,
+               ifd.compression = (int) readScalar(src, entries, valuePos, type, order,
                      bigTiff);
                break;
             case 65000:
@@ -511,51 +512,51 @@ public final class TiffPyramidReader implements AutoCloseable {
                break;
             case 65001:
                if (readPrivateTags && type == 2) {
-                  ifd.axesKey = readAscii(channel, entries, valuePos, count, order, bigTiff);
+                  ifd.axesKey = readAscii(src, entries, valuePos, count, order, bigTiff);
                }
                break;
             case 277:
-               ifd.samplesPerPixel = (int) readScalar(channel, entries, valuePos, type, order,
+               ifd.samplesPerPixel = (int) readScalar(src, entries, valuePos, type, order,
                      bigTiff);
                break;
             case 339:
                ifd.sampleFormat = entries.getShort(valuePos) & 0xFFFF;
                break;
             case 273:
-               ifd.stripOffset = readScalar(channel, entries, valuePos, type, order, bigTiff);
+               ifd.stripOffset = readScalar(src, entries, valuePos, type, order, bigTiff);
                break;
             case 279:
-               ifd.stripByteCount = readScalar(channel, entries, valuePos, type, order, bigTiff);
+               ifd.stripByteCount = readScalar(src, entries, valuePos, type, order, bigTiff);
                break;
             case 330:
-               ifd.subIfds = readOffsets(channel, entries, valuePos, count, order, bigTiff);
+               ifd.subIfds = readOffsets(src, entries, valuePos, count, order, bigTiff);
                break;
             case 270:
-               ifd.imageDescription = readAscii(channel, entries, valuePos, count, order, bigTiff);
+               ifd.imageDescription = readAscii(src, entries, valuePos, count, order, bigTiff);
                break;
             case 322:
-               ifd.tileWidth = (int) readScalar(channel, entries, valuePos, type, order, bigTiff);
+               ifd.tileWidth = (int) readScalar(src, entries, valuePos, type, order, bigTiff);
                break;
             case 323:
-               ifd.tileHeight = (int) readScalar(channel, entries, valuePos, type, order, bigTiff);
+               ifd.tileHeight = (int) readScalar(src, entries, valuePos, type, order, bigTiff);
                break;
             case 324:
-               ifd.tileOffsets = readOffsets(channel, entries, valuePos, count, order, bigTiff);
+               ifd.tileOffsets = readOffsets(src, entries, valuePos, count, order, bigTiff);
                break;
             case 325:
-               ifd.tileByteCounts = readOffsets(channel, entries, valuePos, count, order, bigTiff);
+               ifd.tileByteCounts = readOffsets(src, entries, valuePos, count, order, bigTiff);
                break;
             default:
                break;
          }
       }
-      ByteBuffer next = read(channel, entriesStart + numEntries * entrySize, bigTiff ? 8 : 4)
+      ByteBuffer next = src.read(entriesStart + numEntries * entrySize, bigTiff ? 8 : 4)
             .order(order);
       ifd.nextIfd = bigTiff ? next.getLong(0) : (next.getInt(0) & 0xFFFFFFFFL);
       return ifd;
    }
 
-   private static long readScalar(FileChannel channel, ByteBuffer entries, int valuePos, int type,
+   private static long readScalar(Source src, ByteBuffer entries, int valuePos, int type,
                                   ByteOrder order, boolean bigTiff) throws IOException {
       // Single-count value stored inline in the value field.
       switch (type) {
@@ -571,12 +572,12 @@ public final class TiffPyramidReader implements AutoCloseable {
       }
    }
 
-   private static long[] readOffsets(FileChannel channel, ByteBuffer entries, int valuePos,
+   private static long[] readOffsets(Source src, ByteBuffer entries, int valuePos,
                                      long count, ByteOrder order, boolean bigTiff)
          throws IOException {
       int elemSize = bigTiff ? 8 : 4;
       long inlineCap = bigTiff ? 8 : 4;
-      if (count < 0 || count > channel.size() / elemSize) {
+      if (count < 0 || count > src.size / elemSize) {
          throw new IOException("Implausible offset-array length " + count);
       }
       long[] out = new long[(int) count];
@@ -588,14 +589,14 @@ public final class TiffPyramidReader implements AutoCloseable {
          return out;
       }
       long dataOff = bigTiff ? entries.getLong(valuePos) : (entries.getInt(valuePos) & 0xFFFFFFFFL);
-      ByteBuffer data = read(channel, dataOff, count * elemSize).order(order);
+      ByteBuffer data = src.read(dataOff, count * elemSize).order(order);
       for (int i = 0; i < count; i++) {
          out[i] = bigTiff ? data.getLong(i * 8) : (data.getInt(i * 4) & 0xFFFFFFFFL);
       }
       return out;
    }
 
-   private static String readAscii(FileChannel channel, ByteBuffer entries, int valuePos,
+   private static String readAscii(Source src, ByteBuffer entries, int valuePos,
                                    long count, ByteOrder order, boolean bigTiff) throws IOException {
       long inlineCap = bigTiff ? 8 : 4;
       byte[] bytes;
@@ -610,9 +611,44 @@ public final class TiffPyramidReader implements AutoCloseable {
       } else {
          long dataOff = bigTiff ? entries.getLong(valuePos)
                : (entries.getInt(valuePos) & 0xFFFFFFFFL);
-         bytes = read(channel, dataOff, count).array();
+         bytes = src.read(dataOff, count).array();
       }
       return trimmedString(bytes);
+   }
+
+   /**
+    * Reads for the open-time walk of the file. Each IFD, its SubIFDs and their short values sit
+    * close together, so one larger read serves the many small ones that parsing them takes.
+    */
+   private static final class Source {
+      private static final int WINDOW = 16 * 1024;
+      private final FileChannel channel;
+      final long size;
+      private byte[] window = new byte[0];
+      private long windowPos;
+
+      Source(FileChannel channel, long size) {
+         this.channel = channel;
+         this.size = size;
+      }
+
+      /** Exactly {@code len} bytes at {@code pos}; fails if the range is not inside the file. */
+      ByteBuffer read(long pos, long len) throws IOException {
+         if (pos < 0 || len < 0 || len > Integer.MAX_VALUE || pos + len > size) {
+            throw new EOFException("Read of " + len + " bytes at offset " + pos
+                  + " is outside the file");
+         }
+         if (len > WINDOW) {
+            return ByteBuffer.wrap(TiffUtil.readFully(channel, pos, len));
+         }
+         if (pos < windowPos || pos + len > windowPos + window.length) {
+            window = TiffUtil.readFully(channel, pos, Math.min(WINDOW, size - pos));
+            windowPos = pos;
+         }
+         byte[] out = new byte[(int) len];
+         System.arraycopy(window, (int) (pos - windowPos), out, 0, (int) len);
+         return ByteBuffer.wrap(out);
+      }
    }
 
    /** Decode a TIFF ASCII value, dropping its NUL terminator(s). */
