@@ -282,13 +282,14 @@ public final class OMEBigTiffStorage implements MultiresOMEBigTiffAPI {
          try {
             failIfEarlierWriteFailed();
             // Built first: invalid metadata JSON must fail before the plane reaches the file.
-            String sidecarLine = perImageMeta.formatLine(axesCopy, metadataJson);
+            PerImageMetadataStore.Line sidecarLine =
+                  perImageMeta.formatLine(axesCopy, metadataJson);
             TiffPyramidWriter writer = writerFor(posIndex);
             PlaneLocation loc = writer.writePlane(storedPixels, imageWidth, imageHeight,
                   metadataJson, axesKey);
             planeIndex.computeIfAbsent(posIndex, k -> new ConcurrentHashMap<>()).put(axesKey, loc);
             recordPlaneMapping(posIndex, zct);
-            perImageMeta.appendLine(sidecarLine);
+            perImageMeta.append(axesKey, sidecarLine);
             appendedMeta.add(axesKey);
          } catch (Exception e) {
             // The image never reached the disk: stop advertising it (unless an earlier image
@@ -362,8 +363,11 @@ public final class OMEBigTiffStorage implements MultiresOMEBigTiffAPI {
                + "preallocates the planes from the axis counts in the config.");
       }
       final int plane = planeOf(zct);
-      perImageMeta.put(axesKey, metadataJson);
+      // A plane has one metadata record: that of the first tile written to it.
       final boolean firstForPlane = appendedMeta.add(axesKey);
+      if (firstForPlane) {
+         perImageMeta.put(axesKey, metadataJson);
+      }
       final String tileKey = tileKey(posIndex, plane, tileCol, tileRow);
       // RGB tiles arrive as 4 bytes/pixel (BGRA); store the 3-byte interleaved RGB layout.
       final Object storedTile = pixelType.isRgb()
@@ -382,11 +386,11 @@ public final class OMEBigTiffStorage implements MultiresOMEBigTiffAPI {
       return submitWrite(() -> {
          try {
             failIfEarlierWriteFailed();
-            String sidecarLine = firstForPlane
+            PerImageMetadataStore.Line sidecarLine = firstForPlane
                   ? perImageMeta.formatLine(axesCopy, metadataJson) : null;
             writer.writeTile(plane, 0, tileCol, tileRow, storedTile);
             if (sidecarLine != null) {
-               perImageMeta.appendLine(sidecarLine);
+               perImageMeta.append(axesKey, sidecarLine);
             }
          } finally {
             pendingTiles.remove(tileKey, storedTile);
