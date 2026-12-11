@@ -128,6 +128,54 @@ between planes is the previous plane's next-IFD pointer. Reads check the write-p
 first (so a just-queued image is immediately visible) and otherwise read the strip directly from
 the file with a positioned channel read.
 
+`finishedWriting()` finalizes every position file even if one of them fails: all are attempted,
+then the first failure is thrown with any others attached as suppressed exceptions. `close()`
+always releases the writer thread and the file handles.
+
+## Recovering an interrupted acquisition
+
+A position file becomes a valid OME-TIFF only when `finishedWriting()` writes its OME-XML. If the
+process dies first (or finalizing a file fails), the folder still holds everything that was
+written: the pixel data and IFDs of each plane, the sidecar line of each plane, and the
+descriptor from the first image.
+
+**Reading it with this library needs no repair.** `OMEBigTiffStorage.load(...)` opens such a
+dataset and serves every plane that reached the disk, with its metadata and pyramid levels;
+`isComplete()` returns `false` to tell you it was interrupted. What cannot be recovered:
+
+- the last plane, if the crash fell between writing it and recording it in the sidecar (at most
+  one plane), and anything still in the write queue;
+- for tiled datasets, the reduced pyramid levels: they are built by `finishedWriting()`, so only
+  level 0 is available;
+- a position file that is damaged beyond its last complete plane is read up to that plane.
+
+**Other software needs a finalized copy.** QuPath, Bio-Formats and `tifffile` see an un-finalized
+file as a plain multi-page BigTIFF with no OME metadata (no Z/C/T, channels or pixel size). To
+get valid OME-TIFF again, copy the recovered dataset into a new one, using the same config the
+acquisition used:
+
+```java
+OMEBigTiffStorage in = OMEBigTiffStorage.load("/data/acq.ome.tiff");
+OMEBigTiffStorage out = new OMEBigTiffStorage("/data", "acq_repaired",
+      in.getSummaryMetadata(), cfg);              // cfg: axes, levels, compression, pixel size
+for (Map<String, Object> axes : in.getAxesSet()) {
+   OMEBigTiffImage img = in.getImage(axes);
+   if (img == null) {
+      continue;                                    // recorded in the sidecar but not on disk
+   }
+   EssentialImageMetadata em = in.getEssentialImageMetadata(axes);
+   out.putImage(img.pix, img.metadataJson, axes, em.isRGB(), em.getBitDepth(),
+         em.getHeight(), em.getWidth());
+}
+out.close();                                       // finalizes the copy
+in.close();
+```
+
+Two adjustments to that loop: RGB planes are read back as 3-byte R,G,B and must be re-padded to
+4-byte BGRA before `putImage`; and a tiled dataset is copied tile by tile instead, reading each
+tile with `in.getRegion(axes, 0, col * tileW, row * tileH, tileW, tileH)` and writing it with
+`out.putTile(...)`, which also rebuilds the pyramid. Check the copy, then delete the original.
+
 ## Building and testing
 
 Builds with a **JDK 8 toolchain** (or newer) and targets **Java 8 bytecode**

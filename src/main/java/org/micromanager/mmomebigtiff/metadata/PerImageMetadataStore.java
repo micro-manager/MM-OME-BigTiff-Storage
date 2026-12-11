@@ -11,7 +11,9 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -40,6 +42,7 @@ public final class PerImageMetadataStore implements AutoCloseable {
 
    private final Path file;
    private final Map<String, String> byKey = new ConcurrentHashMap<>();
+   private final List<String> loadedOrder = new ArrayList<>(); // sidecar lines, read-only mode
    private BufferedWriter writer; // null in read-only mode
 
    private PerImageMetadataStore(Path file, boolean writable) {
@@ -116,6 +119,16 @@ public final class PerImageMetadataStore implements AutoCloseable {
       return Collections.unmodifiableSet(byKey.keySet());
    }
 
+   /**
+    * The axes key of every line read from the sidecar when it was opened read-only, in file
+    * order and including repeats. Because the writer appends one line per plane as it is
+    * written, the Nth entry for a position is the Nth plane (IFD) of that position's file,
+    * which is how planes are located in a file that was never finalized.
+    */
+   public List<String> loadedKeysInFileOrder() {
+      return Collections.unmodifiableList(loadedOrder);
+   }
+
    private void load() {
       if (!Files.exists(file)) {
          return;
@@ -126,12 +139,26 @@ public final class PerImageMetadataStore implements AutoCloseable {
             if (raw.trim().isEmpty()) {
                continue;
             }
-            Map<String, Object> obj = MAPPER.readValue(raw, MAP_TYPE);
-            @SuppressWarnings("unchecked")
-            Map<String, Object> axes = (Map<String, Object>) obj.get("axes");
-            Object meta = obj.get("meta");
+            Map<String, Object> axes;
+            Object meta;
+            try {
+               Map<String, Object> obj = MAPPER.readValue(raw, MAP_TYPE);
+               @SuppressWarnings("unchecked")
+               Map<String, Object> a = (Map<String, Object>) obj.get("axes");
+               axes = a;
+               meta = obj.get("meta");
+            } catch (IOException | RuntimeException e) {
+               axes = null;
+               meta = null;
+            }
+            if (axes == null) {
+               // Lines are appended whole and in order, so a malformed one is the torn tail of
+               // an interrupted acquisition: everything before it is valid, nothing follows.
+               break;
+            }
             String key = org.micromanager.mmomebigtiff.AxesKey.serialize(axes);
             byKey.put(key, meta == null ? "null" : MAPPER.writeValueAsString(meta));
+            loadedOrder.add(key);
          }
       } catch (IOException e) {
          throw new UncheckedIOException(e);

@@ -9,6 +9,7 @@ import org.w3c.dom.NodeList;
 import javax.xml.parsers.DocumentBuilder;
 import javax.xml.parsers.DocumentBuilderFactory;
 import java.io.ByteArrayInputStream;
+import java.io.EOFException;
 import java.io.IOException;
 import java.io.RandomAccessFile;
 import java.nio.ByteBuffer;
@@ -33,6 +34,13 @@ import java.util.Map;
  *       OME-XML {@code TiffData} records.</li>
  * </ul>
  *
+ * <p><b>Un-finalized files.</b> The OME-XML is only written when the writer finishes, so a file
+ * left behind by a crash or a failed finish has intact planes but no usable OME-XML. Such a file
+ * still opens: {@link #isFinalized()} is false, the pixel type is taken from the TIFF tags, there
+ * is no {@code (z,c,t)} mapping, and planes are addressed by IFD index via
+ * {@link #locationByIfd}. A truncated tail is ignored (the planes before it are kept). For tiled
+ * files only level 0 is exposed, because the reduced levels are synthesized at finish.
+ *
  * <p>The open file channel is retained so pixels can be read on demand; call {@link #close} when
  * finished.
  */
@@ -49,10 +57,13 @@ public final class TiffPyramidReader implements AutoCloseable {
    private final int sizeT;
    private final int numLevels;
    private final Map<String, PlaneLocation> byZct;
+   private final List<PlaneLocation> planesByIfd;
+   private final boolean finalized;
 
    private TiffPyramidReader(RandomAccessFile raf, FileChannel channel, ByteOrder order,
                              PixelType type, int sizeX, int sizeY, int sizeZ, int sizeC, int sizeT,
-                             int numLevels, Map<String, PlaneLocation> byZct) {
+                             int numLevels, Map<String, PlaneLocation> byZct,
+                             List<PlaneLocation> planesByIfd, boolean finalized) {
       this.raf = raf;
       this.channel = channel;
       this.order = order;
@@ -64,6 +75,26 @@ public final class TiffPyramidReader implements AutoCloseable {
       this.sizeT = sizeT;
       this.numLevels = numLevels;
       this.byZct = byZct;
+      this.planesByIfd = planesByIfd;
+      this.finalized = finalized;
+   }
+
+   /**
+    * Whether the file carries usable OME-XML, i.e. its writer finished. When false there is no
+    * {@code (z,c,t)} mapping ({@link #location} returns null); use {@link #locationByIfd}.
+    */
+   public boolean isFinalized() {
+      return finalized;
+   }
+
+   /** Number of intact full-resolution planes (top-level IFDs) found in the file. */
+   public int planeCount() {
+      return planesByIfd.size();
+   }
+
+   /** Location of the plane stored in the given top-level IFD (file order), or null. */
+   public PlaneLocation locationByIfd(int ifd) {
+      return ifd >= 0 && ifd < planesByIfd.size() ? planesByIfd.get(ifd) : null;
    }
 
    public ByteOrder order() {
@@ -128,7 +159,8 @@ public final class TiffPyramidReader implements AutoCloseable {
       int tileIndex = tileRow * loc.tilesAcross[level] + tileCol;
       long off = loc.tileOffsets[level][tileIndex];
       long count = loc.tileByteCounts[level][tileIndex];
-      if (off == 0 || count == 0) {
+      // Never written, or (in a file cut short by a crash) pointing past the end: absent tile.
+      if (off <= 0 || count <= 0 || count > Integer.MAX_VALUE || off + count > channel.size()) {
          return TiffPixelCodec.fromRawBytes(new byte[TiffPixelCodec.rawByteCount(type, numPixels)],
                type, order, numPixels);
       }
@@ -180,54 +212,87 @@ public final class TiffPyramidReader implements AutoCloseable {
       RandomAccessFile raf = new RandomAccessFile(file.toFile(), "r");
       FileChannel channel = raf.getChannel();
       try {
-         ByteBuffer head = read(channel, 0, 16);
-         short bo = head.getShort(0);
-         ByteOrder order = bo == 0x4D4D ? ByteOrder.BIG_ENDIAN : ByteOrder.LITTLE_ENDIAN;
-         head.order(order);
-         int version = head.getShort(2) & 0xFFFF;
-         boolean bigTiff = version == 43;
-
-         long firstIfd;
-         if (bigTiff) {
-            firstIfd = head.getLong(8);
-         } else {
-            firstIfd = head.getInt(4) & 0xFFFFFFFFL;
+         long fileSize = channel.size();
+         ByteOrder order = ByteOrder.LITTLE_ENDIAN;
+         boolean bigTiff = true;
+         long firstIfd = 0;
+         // A file shorter than the header was created but never written to: no planes.
+         if (fileSize >= 16) {
+            ByteBuffer head = read(channel, 0, 16);
+            short bo = head.getShort(0);
+            if (bo != 0x4D4D && bo != 0x4949) {
+               throw new IOException("Not a TIFF file: " + file);
+            }
+            order = bo == 0x4D4D ? ByteOrder.BIG_ENDIAN : ByteOrder.LITTLE_ENDIAN;
+            head.order(order);
+            int version = head.getShort(2) & 0xFFFF;
+            if (version != 42 && version != 43) {
+               throw new IOException("Not a TIFF file: " + file);
+            }
+            bigTiff = version == 43;
+            firstIfd = bigTiff ? head.getLong(8) : (head.getInt(4) & 0xFFFFFFFFL);
          }
 
          List<PlaneLocation> planesByIfd = new ArrayList<>();
-         String omeXml = null;
+         Ome ome = null;
+         Ifd firstIfdEntry = null;
          long ifdOff = firstIfd;
-         boolean first = true;
          while (ifdOff != 0) {
-            Ifd ifd = readIfd(channel, ifdOff, order, bigTiff);
-            if (first) {
-               omeXml = ifd.imageDescription;
-               first = false;
+            PlaneLocation loc;
+            Ifd ifd;
+            try {
+               ifd = readIfd(channel, ifdOff, order, bigTiff);
+               if (firstIfdEntry == null) {
+                  firstIfdEntry = ifd;
+                  ome = tryParseOme(ifd.imageDescription);
+               }
+               // Reduced levels of a tiled plane only exist once the writer has finished.
+               boolean withPyramid = ome != null || ifd.tileWidth == 0;
+               loc = planeFromIfd(channel, ifd, order, bigTiff, withPyramid);
+            } catch (IOException | RuntimeException e) {
+               break; // torn tail: keep the planes read so far
             }
-            planesByIfd.add(planeFromIfd(channel, ifd, order, bigTiff));
+            if (!stripsWithinFile(loc, fileSize)) {
+               break;
+            }
+            planesByIfd.add(loc);
+            if (planesByIfd.size() > MAX_PLANES) {
+               throw new IOException("IFD chain does not terminate in " + file);
+            }
             ifdOff = ifd.nextIfd;
          }
 
-         if (omeXml == null) {
-            throw new IOException("No OME-XML ImageDescription in first IFD of " + file);
-         }
-         Ome ome = parseOme(omeXml);
-
+         boolean finalized = ome != null;
          Map<String, PlaneLocation> byZct = new HashMap<>();
-         for (int[] td : ome.tiffData) {
-            int ifd = td[0];
-            int z = td[1];
-            int c = td[2];
-            int t = td[3];
-            if (ifd >= 0 && ifd < planesByIfd.size()) {
-               byZct.put(zctKey(z, c, t), planesByIfd.get(ifd));
+         PixelType type;
+         int sizeX;
+         int sizeY;
+         int sizeZ = 1;
+         int sizeC = 1;
+         int sizeT = 1;
+         if (finalized) {
+            for (int[] td : ome.tiffData) {
+               int ifd = td[0];
+               if (ifd >= 0 && ifd < planesByIfd.size()) {
+                  byZct.put(zctKey(td[1], td[2], td[3]), planesByIfd.get(ifd));
+               }
             }
+            type = ome.type;
+            sizeX = ome.sizeX;
+            sizeY = ome.sizeY;
+            sizeZ = ome.sizeZ;
+            sizeC = ome.sizeC;
+            sizeT = ome.sizeT;
+         } else {
+            // No OME-XML: describe the pixels from the first IFD's TIFF tags instead.
+            type = firstIfdEntry == null ? PixelType.GRAY16 : typeFromTags(firstIfdEntry);
+            sizeX = firstIfdEntry == null ? 0 : (int) firstIfdEntry.width;
+            sizeY = firstIfdEntry == null ? 0 : (int) firstIfdEntry.height;
          }
          int numLevels = planesByIfd.isEmpty() ? 1 : planesByIfd.get(0).numLevels();
 
-         TiffPyramidReader r = new TiffPyramidReader(raf, channel, order, ome.type,
-               ome.sizeX, ome.sizeY, ome.sizeZ, ome.sizeC, ome.sizeT, numLevels, byZct);
-         return r;
+         return new TiffPyramidReader(raf, channel, order, type, sizeX, sizeY, sizeZ, sizeC,
+               sizeT, numLevels, byZct, planesByIfd, finalized);
       } catch (IOException e) {
          channel.close();
          raf.close();
@@ -239,12 +304,54 @@ public final class TiffPyramidReader implements AutoCloseable {
       }
    }
 
+   /** Guards against a cyclic IFD chain in a corrupt file. */
+   private static final int MAX_PLANES = 50_000_000;
+
+   /** The parsed OME-XML, or null if the description is absent or not (yet) valid OME-XML. */
+   private static Ome tryParseOme(String xml) {
+      if (xml == null || xml.trim().isEmpty()) {
+         return null;
+      }
+      try {
+         return parseOme(xml);
+      } catch (IOException | RuntimeException e) {
+         return null;
+      }
+   }
+
+   private static PixelType typeFromTags(Ifd ifd) {
+      if (ifd.samplesPerPixel >= 3) {
+         return PixelType.RGB8;
+      }
+      if (ifd.sampleFormat == PixelType.SAMPLE_FORMAT_FLOAT || ifd.bitsPerSample == 32) {
+         return PixelType.GRAY32;
+      }
+      return ifd.bitsPerSample == 8 ? PixelType.GRAY8 : PixelType.GRAY16;
+   }
+
+   /** Whether every strip of an untiled plane lies inside the file (tiles are checked on read). */
+   private static boolean stripsWithinFile(PlaneLocation loc, long fileSize) {
+      if (loc.tiled) {
+         return true;
+      }
+      for (int l = 0; l < loc.numLevels(); l++) {
+         if (loc.offset[l] <= 0 || loc.byteCount[l] < 0
+               || loc.offset[l] + loc.byteCount[l] > fileSize) {
+            return false;
+         }
+      }
+      return true;
+   }
+
    private static PlaneLocation planeFromIfd(FileChannel channel, Ifd ifd, ByteOrder order,
-                                             boolean bigTiff) throws IOException {
+                                             boolean bigTiff, boolean withPyramid)
+         throws IOException {
       List<Ifd> levels = new ArrayList<>();
       levels.add(ifd);
-      for (long subOff : ifd.subIfds) {
-         levels.add(readIfd(channel, subOff, order, bigTiff));
+      if (withPyramid) {
+         for (long subOff : ifd.subIfds) {
+            levels.add(readIfd(channel, subOff, order, bigTiff));
+         }
       }
       if (ifd.tileWidth > 0) {
          PlaneLocation loc = PlaneLocation.tiled(levels.size(), ifd.tileWidth, ifd.tileHeight);
@@ -287,6 +394,10 @@ public final class TiffPyramidReader implements AutoCloseable {
       int tileHeight;
       long[] tileOffsets = new long[0];
       long[] tileByteCounts = new long[0];
+      // Sample layout, used to derive the pixel type when there is no OME-XML.
+      int bitsPerSample = 16;
+      int samplesPerPixel = 1;
+      int sampleFormat = PixelType.SAMPLE_FORMAT_UINT;
    }
 
    private static Ifd readIfd(FileChannel channel, long off, ByteOrder order, boolean bigTiff)
@@ -304,8 +415,11 @@ public final class TiffPyramidReader implements AutoCloseable {
          entrySize = 12;
          headerSize = 2;
       }
+      if (numEntries < 0 || numEntries > 65535) {
+         throw new IOException("Implausible IFD entry count " + numEntries + " at offset " + off);
+      }
       long entriesStart = off + headerSize;
-      ByteBuffer entries = read(channel, entriesStart, (int) (numEntries * entrySize)).order(order);
+      ByteBuffer entries = read(channel, entriesStart, numEntries * entrySize).order(order);
       for (int i = 0; i < numEntries; i++) {
          int base = i * entrySize;
          int tag = entries.getShort(base) & 0xFFFF;
@@ -319,6 +433,16 @@ public final class TiffPyramidReader implements AutoCloseable {
                break;
             case 257:
                ifd.height = readScalar(channel, entries, valuePos, type, order, bigTiff);
+               break;
+            case 258: // first value only; inline for up to 4 SHORTs (BigTIFF) / 2 (classic)
+               ifd.bitsPerSample = entries.getShort(valuePos) & 0xFFFF;
+               break;
+            case 277:
+               ifd.samplesPerPixel = (int) readScalar(channel, entries, valuePos, type, order,
+                     bigTiff);
+               break;
+            case 339:
+               ifd.sampleFormat = entries.getShort(valuePos) & 0xFFFF;
                break;
             case 273:
                ifd.stripOffset = readScalar(channel, entries, valuePos, type, order, bigTiff);
@@ -375,6 +499,9 @@ public final class TiffPyramidReader implements AutoCloseable {
          throws IOException {
       int elemSize = bigTiff ? 8 : 4;
       long inlineCap = bigTiff ? 8 : 4;
+      if (count < 0 || count > channel.size() / elemSize) {
+         throw new IOException("Implausible offset-array length " + count);
+      }
       long[] out = new long[(int) count];
       if (count * elemSize <= inlineCap) {
          for (int i = 0; i < count; i++) {
@@ -384,7 +511,7 @@ public final class TiffPyramidReader implements AutoCloseable {
          return out;
       }
       long dataOff = bigTiff ? entries.getLong(valuePos) : (entries.getInt(valuePos) & 0xFFFFFFFFL);
-      ByteBuffer data = read(channel, dataOff, (int) (count * elemSize)).order(order);
+      ByteBuffer data = read(channel, dataOff, count * elemSize).order(order);
       for (int i = 0; i < count; i++) {
          out[i] = bigTiff ? data.getLong(i * 8) : (data.getInt(i * 4) & 0xFFFFFFFFL);
       }
@@ -395,6 +522,9 @@ public final class TiffPyramidReader implements AutoCloseable {
                                    long count, ByteOrder order, boolean bigTiff) throws IOException {
       long inlineCap = bigTiff ? 8 : 4;
       byte[] bytes;
+      if (count < 0) {
+         throw new IOException("Implausible string length " + count);
+      }
       if (count <= inlineCap) {
          bytes = new byte[(int) count];
          for (int i = 0; i < count; i++) {
@@ -403,7 +533,7 @@ public final class TiffPyramidReader implements AutoCloseable {
       } else {
          long dataOff = bigTiff ? entries.getLong(valuePos)
                : (entries.getInt(valuePos) & 0xFFFFFFFFL);
-         bytes = read(channel, dataOff, (int) count).array();
+         bytes = read(channel, dataOff, count).array();
       }
       int len = bytes.length;
       while (len > 0 && bytes[len - 1] == 0) {
@@ -412,8 +542,13 @@ public final class TiffPyramidReader implements AutoCloseable {
       return new String(bytes, 0, len, StandardCharsets.UTF_8);
    }
 
-   private static ByteBuffer read(FileChannel channel, long pos, int len) throws IOException {
-      ByteBuffer bb = ByteBuffer.allocate(len);
+   /** Read exactly {@code len} bytes at {@code pos}; fails if the range is not inside the file. */
+   private static ByteBuffer read(FileChannel channel, long pos, long len) throws IOException {
+      if (pos < 0 || len < 0 || len > Integer.MAX_VALUE || pos + len > channel.size()) {
+         throw new EOFException("Read of " + len + " bytes at offset " + pos
+               + " is outside the file");
+      }
+      ByteBuffer bb = ByteBuffer.allocate((int) len);
       while (bb.hasRemaining()) {
          int n = channel.read(bb, pos + bb.position());
          if (n < 0) {
