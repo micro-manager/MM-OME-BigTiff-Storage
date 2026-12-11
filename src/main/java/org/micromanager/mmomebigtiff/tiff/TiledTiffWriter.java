@@ -12,6 +12,11 @@ import java.nio.ByteOrder;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.util.ArrayDeque;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 
 /**
  * Streaming writer for one <b>tiled</b> pyramidal OME-BigTIFF file (one stage position), for
@@ -220,13 +225,45 @@ public final class TiledTiffWriter implements AutoCloseable {
          throw new IndexOutOfBoundsException("tile (" + tileCol + "," + tileRow + ") out of grid "
                + tilesAcross[level] + "x" + tilesDown[level] + " at level " + level);
       }
-      writeTileInternal(planeIndex, level, tileCol, tileRow, tilePixels);
+      writeTileInternal(planeIndex, level, tileCol, tileRow, encodeTile(tilePixels));
+   }
+
+   /**
+    * Do the CPU work of writing a tile (byte conversion and compression) without touching the
+    * file. Safe to call from any thread, so tiles can be prepared in parallel;
+    * {@link #writeEncodedTile} then only appends the result.
+    */
+   public byte[] encodeTile(Object tilePixels) {
+      byte[] raw = TiffPixelCodec.toRawBytes(tilePixels, type, order);
+      return compression == Compression.DEFLATE ? TiffPixelCodec.deflate(raw) : raw;
+   }
+
+   /** Write a tile prepared by {@link #encodeTile} on this writer. */
+   public synchronized void writeEncodedTile(int planeIndex, int level, int tileCol, int tileRow,
+                                             byte[] encodedTile) throws IOException {
+      if (finished) {
+         throw new IllegalStateException("Writer already finished: " + file);
+      }
+      checkPlaneLevel(planeIndex, level);
+      if (tileCol < 0 || tileCol >= tilesAcross[level] || tileRow < 0
+            || tileRow >= tilesDown[level]) {
+         throw new IndexOutOfBoundsException("tile (" + tileCol + "," + tileRow + ") out of grid "
+               + tilesAcross[level] + "x" + tilesDown[level] + " at level " + level);
+      }
+      writeTileInternal(planeIndex, level, tileCol, tileRow, encodedTile);
    }
 
    /** Whether a tile has been written (its on-disk offset slot is non-zero). */
    public synchronized boolean hasTile(int planeIndex, int level, int tileCol, int tileRow)
          throws IOException {
       checkPlaneLevel(planeIndex, level);
+      return hasTileUnlocked(planeIndex, level, tileCol, tileRow);
+   }
+
+   // The unlocked variants only do positioned reads, so the threads that build the pyramid in
+   // finish() can use them while finish() itself holds this writer's lock.
+   private boolean hasTileUnlocked(int planeIndex, int level, int tileCol, int tileRow)
+         throws IOException {
       int tileIndex = tileRow * tilesAcross[level] + tileCol;
       return readArraySlot(tileByteCountsArrayPos[planeIndex][level], tileIndex) != 0
             || readArraySlot(tileOffsetsArrayPos[planeIndex][level], tileIndex) != 0;
@@ -236,6 +273,11 @@ public final class TiledTiffWriter implements AutoCloseable {
    public synchronized Object readTile(int planeIndex, int level, int tileCol, int tileRow)
          throws IOException {
       checkPlaneLevel(planeIndex, level);
+      return readTileUnlocked(planeIndex, level, tileCol, tileRow);
+   }
+
+   private Object readTileUnlocked(int planeIndex, int level, int tileCol, int tileRow)
+         throws IOException {
       int tileIndex = tileRow * tilesAcross[level] + tileCol;
       long off = readArraySlot(tileOffsetsArrayPos[planeIndex][level], tileIndex);
       long count = readArraySlot(tileByteCountsArrayPos[planeIndex][level], tileIndex);
@@ -290,18 +332,72 @@ public final class TiledTiffWriter implements AutoCloseable {
       finished = true;
    }
 
+   /**
+    * Build every reduced level from the one below it. Reading, downsampling and compressing the
+    * tiles of a level runs on several threads; this thread appends the results in order. A level
+    * is complete before the next one starts, since that one reads it.
+    */
    private void generatePyramid() throws IOException {
-      for (int l = 1; l < numLevels; l++) {
-         for (int p = 0; p < numPlanes; p++) {
-            for (int tr = 0; tr < tilesDown[l]; tr++) {
-               for (int tc = 0; tc < tilesAcross[l]; tc++) {
-                  Object tile = downsampledTile(p, l, tc, tr);
-                  if (tile != null) {
-                     writeTileInternal(p, l, tc, tr, tile);
+      if (numLevels < 2) {
+         return;
+      }
+      int threads = Math.max(1, Math.min(8, Runtime.getRuntime().availableProcessors()));
+      ExecutorService pool = Executors.newFixedThreadPool(threads, r -> {
+         Thread t = new Thread(r, "OMEBigTiff pyramid builder");
+         t.setDaemon(true);
+         return t;
+      });
+      try {
+         // Tiles in flight at once: enough to keep the threads busy, few enough to bound memory.
+         final int window = threads * 4;
+         ArrayDeque<int[]> coords = new ArrayDeque<>();
+         ArrayDeque<Future<byte[]>> inFlight = new ArrayDeque<>();
+         for (int l = 1; l < numLevels; l++) {
+            final int level = l;
+            for (int p = 0; p < numPlanes; p++) {
+               final int plane = p;
+               for (int tr = 0; tr < tilesDown[l]; tr++) {
+                  for (int tc = 0; tc < tilesAcross[l]; tc++) {
+                     final int col = tc;
+                     final int row = tr;
+                     coords.add(new int[]{p, tc, tr});
+                     inFlight.add(pool.submit(() -> {
+                        Object tile = downsampledTile(plane, level, col, row);
+                        return tile == null ? null : encodeTile(tile);
+                     }));
+                     if (inFlight.size() >= window) {
+                        writeNextBuilt(level, coords, inFlight);
+                     }
                   }
                }
             }
+            while (!inFlight.isEmpty()) {
+               writeNextBuilt(level, coords, inFlight);
+            }
          }
+      } finally {
+         pool.shutdownNow();
+      }
+   }
+
+   private void writeNextBuilt(int level, ArrayDeque<int[]> coords,
+                               ArrayDeque<Future<byte[]>> inFlight) throws IOException {
+      int[] c = coords.remove();
+      byte[] encoded;
+      try {
+         encoded = inFlight.remove().get();
+      } catch (InterruptedException e) {
+         Thread.currentThread().interrupt();
+         throw new IOException("Interrupted while building the pyramid", e);
+      } catch (ExecutionException e) {
+         Throwable cause = e.getCause();
+         if (cause instanceof IOException) {
+            throw (IOException) cause;
+         }
+         throw new IOException("Failed to build pyramid tile", cause);
+      }
+      if (encoded != null) {
+         writeTileInternal(c[0], level, c[1], c[2], encoded);
       }
    }
 
@@ -328,11 +424,11 @@ public final class TiledTiffWriter implements AutoCloseable {
             if (stc >= tilesAcross[src] || str >= tilesDown[src]) {
                continue;
             }
-            if (!hasTile(plane, src, stc, str)) {
+            if (!hasTileUnlocked(plane, src, stc, str)) {
                continue;
             }
             any = true;
-            Object srcTile = readTile(plane, src, stc, str);
+            Object srcTile = readTileUnlocked(plane, src, stc, str);
             // Copy the valid part of this source tile into the block at (dc*tileW, dr*tileH).
             int dstX = dc * tileW;
             int dstY = dr * tileH;
@@ -356,9 +452,7 @@ public final class TiledTiffWriter implements AutoCloseable {
 
    // Internal write that bypasses the finished check (used during finish()).
    private void writeTileInternal(int planeIndex, int level, int tileCol, int tileRow,
-                                  Object tilePixels) throws IOException {
-      byte[] raw = TiffPixelCodec.toRawBytes(tilePixels, type, order);
-      byte[] bytes = compression == Compression.DEFLATE ? TiffPixelCodec.deflate(raw) : raw;
+                                  byte[] bytes) throws IOException {
       int tileIndex = tileRow * tilesAcross[level] + tileCol;
       long off = writePos; // writePos is kept even; tile offsets stay word-aligned
       writeAt(off, ByteBuffer.wrap(bytes));

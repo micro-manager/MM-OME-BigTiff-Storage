@@ -65,6 +65,10 @@ public final class OMEBigTiffStorage implements MultiresOMEBigTiffAPI {
 
    // Writer thread + bounded queue (NDTiff-style back-pressure).
    private final ExecutorService writeExecutor;
+   // Prepares planes and tiles for writing (downsampling, compression) on several threads; the
+   // single writer thread then appends the results in the order they were queued. Null when
+   // the dataset is read-only.
+   private final ExecutorService encodeExecutor;
    private final LinkedBlockingQueue<FutureTask<Void>> writingQueue;
    private final int writingQueueMaxSize;
    private volatile Exception writingException;
@@ -171,6 +175,12 @@ public final class OMEBigTiffStorage implements MultiresOMEBigTiffAPI {
          t.setDaemon(true);
          return t;
       });
+      int encoders = Math.max(1, Math.min(8, Runtime.getRuntime().availableProcessors() - 1));
+      this.encodeExecutor = Executors.newFixedThreadPool(encoders, r -> {
+         Thread t = new Thread(r, "OMEBigTiff encoder");
+         t.setDaemon(true);
+         return t;
+      });
    }
 
    /** Open an existing dataset for reading. */
@@ -192,6 +202,7 @@ public final class OMEBigTiffStorage implements MultiresOMEBigTiffAPI {
       this.uniqueAcqName = root.getFileName().toString();
       this.config = config;
       this.perImageMeta = PerImageMetadataStore.openReadOnly(root);
+      this.encodeExecutor = null;
       this.writingQueueMaxSize = this.config.getSavingQueueSize();
       this.writingQueue = new LinkedBlockingQueue<>(writingQueueMaxSize);
       this.writeExecutor = Executors.newSingleThreadExecutor(r -> {
@@ -277,6 +288,12 @@ public final class OMEBigTiffStorage implements MultiresOMEBigTiffAPI {
       final Pending queued = new Pending(storedPixels, imageWidth, imageHeight);
       perImageMeta.put(axesKey, metadataJson);
       pending.put(axesKey, queued);
+      final PixelType encodeType = pixelType;
+      final int encodeLevels = numResLevels;
+      final Future<TiffPyramidWriter.EncodedPlane> encoded = encodeExecutor.submit(
+            () -> TiffPyramidWriter.encode(storedPixels, imageWidth, imageHeight, encodeType,
+                  encodeLevels,
+                  config.getCompression(), BYTE_ORDER));
 
       return submitWrite(() -> {
          try {
@@ -285,8 +302,7 @@ public final class OMEBigTiffStorage implements MultiresOMEBigTiffAPI {
             PerImageMetadataStore.Line sidecarLine =
                   perImageMeta.formatLine(axesCopy, metadataJson);
             TiffPyramidWriter writer = writerFor(posIndex);
-            PlaneLocation loc = writer.writePlane(storedPixels, imageWidth, imageHeight,
-                  metadataJson, axesKey);
+            PlaneLocation loc = writer.writePlane(await(encoded), metadataJson, axesKey);
             planeIndex.computeIfAbsent(posIndex, k -> new ConcurrentHashMap<>()).put(axesKey, loc);
             recordPlaneMapping(posIndex, zct);
             perImageMeta.append(axesKey, sidecarLine);
@@ -383,12 +399,14 @@ public final class OMEBigTiffStorage implements MultiresOMEBigTiffAPI {
          throw new UncheckedIOException("Failed to open tiled writer for position " + posIndex, e);
       }
 
+      final Future<byte[]> encoded = encodeExecutor.submit(() -> writer.encodeTile(storedTile));
+
       return submitWrite(() -> {
          try {
             failIfEarlierWriteFailed();
             PerImageMetadataStore.Line sidecarLine = firstForPlane
                   ? perImageMeta.formatLine(axesCopy, metadataJson) : null;
-            writer.writeTile(plane, 0, tileCol, tileRow, storedTile);
+            writer.writeEncodedTile(plane, 0, tileCol, tileRow, await(encoded));
             if (sidecarLine != null) {
                perImageMeta.append(axesKey, sidecarLine);
             }
@@ -983,6 +1001,9 @@ public final class OMEBigTiffStorage implements MultiresOMEBigTiffAPI {
          if (writeExecutor != null) {
             writeExecutor.shutdown();
          }
+         if (encodeExecutor != null) {
+            encodeExecutor.shutdown();
+         }
          try {
             perImageMeta.close();
          } finally {
@@ -1037,6 +1058,19 @@ public final class OMEBigTiffStorage implements MultiresOMEBigTiffAPI {
          }
       });
       return ft;
+   }
+
+   /** The result of work handed to the encoder threads, with its failure unwrapped. */
+   private static <T> T await(Future<T> prepared) throws Exception {
+      try {
+         return prepared.get();
+      } catch (java.util.concurrent.ExecutionException e) {
+         Throwable cause = e.getCause();
+         if (cause instanceof Exception) {
+            throw (Exception) cause;
+         }
+         throw e;
+      }
    }
 
    /**

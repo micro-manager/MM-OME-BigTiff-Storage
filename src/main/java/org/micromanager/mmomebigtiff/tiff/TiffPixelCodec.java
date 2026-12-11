@@ -2,9 +2,9 @@ package org.micromanager.mmomebigtiff.tiff;
 
 import org.micromanager.mmomebigtiff.PixelType;
 
-import java.io.ByteArrayOutputStream;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.util.Arrays;
 import java.util.zip.DataFormatException;
 import java.util.zip.Deflater;
 import java.util.zip.Inflater;
@@ -139,19 +139,55 @@ public final class TiffPixelCodec {
       return rgb;
    }
 
-   /** Deflate (zlib) compression of a raw strip. */
+   /**
+    * Write a primitive pixel array into {@code dst} starting at byte {@code at}, as the raw bytes
+    * {@link #toRawBytes} would produce, without building that array. Does not move
+    * {@code dst}'s position.
+    */
+   public static void putRaw(ByteBuffer dst, int at, Object pixels, PixelType type,
+                             ByteOrder order) {
+      ByteBuffer view = dst.duplicate().order(order);
+      view.position(at);
+      switch (type) {
+         case GRAY8:
+         case RGB8:
+            view.put((byte[]) pixels);
+            break;
+         case GRAY16:
+            view.asShortBuffer().put((short[]) pixels);
+            break;
+         case GRAY32:
+            view.asFloatBuffer().put((float[]) pixels);
+            break;
+         default:
+            throw new IllegalArgumentException("Unsupported pixel type: " + type);
+      }
+   }
+
+   // One compressor per thread, reused: creating one allocates a few hundred kilobytes of native
+   // memory, which costs more than compressing a small tile or a low pyramid level.
+   private static final ThreadLocal<Deflater> DEFLATER = new ThreadLocal<Deflater>() {
+      @Override
+      protected Deflater initialValue() {
+         return new Deflater(Deflater.DEFAULT_COMPRESSION);
+      }
+   };
+
+   /** Deflate (zlib) compression of a raw strip. Safe to call from several threads at once. */
    public static byte[] deflate(byte[] raw) {
-      Deflater deflater = new Deflater(Deflater.DEFAULT_COMPRESSION);
+      Deflater deflater = DEFLATER.get();
+      deflater.reset();
       deflater.setInput(raw);
       deflater.finish();
-      ByteArrayOutputStream out = new ByteArrayOutputStream(Math.max(64, raw.length / 2));
-      byte[] buf = new byte[8192];
+      byte[] out = new byte[Math.max(64, raw.length / 2)];
+      int total = 0;
       while (!deflater.finished()) {
-         int n = deflater.deflate(buf);
-         out.write(buf, 0, n);
+         if (total == out.length) {
+            out = Arrays.copyOf(out, out.length * 2);
+         }
+         total += deflater.deflate(out, total, out.length - total);
       }
-      deflater.end();
-      return out.toByteArray();
+      return total == out.length ? out : Arrays.copyOf(out, total);
    }
 
    /** Inverse of {@link #deflate}; {@code rawLength} is the known uncompressed size. */
