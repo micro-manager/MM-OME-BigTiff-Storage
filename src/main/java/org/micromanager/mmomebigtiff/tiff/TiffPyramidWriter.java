@@ -6,10 +6,8 @@ import org.micromanager.mmomebigtiff.PixelType;
 import org.micromanager.mmomebigtiff.Version;
 
 import java.io.IOException;
-import java.io.RandomAccessFile;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
-import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 
@@ -29,8 +27,8 @@ import java.nio.file.Path;
  * <p>Each plane and all of its pyramid levels are laid out in a single in-memory buffer whose
  * offsets are computed up front and appended to the file in one write, so the only cross-plane
  * link that must be patched on disk is the previous plane's next-IFD pointer. Positioned
- * {@link FileChannel} reads make {@link #readLevel} safe to call from other threads while writing
- * proceeds.
+ * reads make {@link #readLevel} safe to call from other threads while writing proceeds, also
+ * from a thread that gets interrupted.
  */
 public final class TiffPyramidWriter implements AutoCloseable {
 
@@ -87,8 +85,9 @@ public final class TiffPyramidWriter implements AutoCloseable {
    private final double pixelsPerCmX; // level-0 resolution for the X/Y resolution tags;
    private final double pixelsPerCmY; // 0 = pixel size unknown
 
-   private final RandomAccessFile raf;
-   private final FileChannel channel;
+   // Reads from other threads share this channel with the writer thread; it reopens itself
+   // if an interrupted reader closes it (see ReopeningChannel).
+   private final ReopeningChannel channel;
 
    private long writePos;                 // next free file offset
    private boolean headerWritten;
@@ -117,9 +116,7 @@ public final class TiffPyramidWriter implements AutoCloseable {
       this.softwareBytes = asciiz(Version.SOFTWARE);
       this.pixelsPerCmX = TiffUtil.pixelsPerCm(pixelSizeXUm);
       this.pixelsPerCmY = TiffUtil.pixelsPerCm(pixelSizeYUm);
-      this.raf = new RandomAccessFile(file.toFile(), "rw");
-      this.raf.setLength(0);
-      this.channel = raf.getChannel();
+      this.channel = ReopeningChannel.create(file);
    }
 
    public Path getFile() {
@@ -371,7 +368,7 @@ public final class TiffPyramidWriter implements AutoCloseable {
    /** Read one level's pixels from an already-written plane. Thread-safe with concurrent writes. */
    public Object readLevel(PlaneLocation loc, int level) throws IOException {
       int numPixels = loc.width[level] * loc.height[level];
-      byte[] onDisk = TiffUtil.readFully(channel, loc.offset[level], loc.byteCount[level]);
+      byte[] onDisk = channel.readFully(loc.offset[level], loc.byteCount[level]);
       byte[] raw = compression == Compression.DEFLATE
             ? TiffPixelCodec.inflate(onDisk, TiffPixelCodec.rawByteCount(type, numPixels))
             : onDisk;
@@ -406,22 +403,13 @@ public final class TiffPyramidWriter implements AutoCloseable {
       }
       // The last plane's next-IFD pointer already holds 0 (buffers are zero-initialised).
       channel.force(true);
-      raf.setLength(writePos);
+      channel.truncate(writePos);
       finished = true;
    }
 
    @Override
    public synchronized void close() {
-      try {
-         channel.close();
-      } catch (IOException ignore) {
-         // best effort
-      }
-      try {
-         raf.close();
-      } catch (IOException ignore) {
-         // best effort
-      }
+      channel.close();
    }
 
    // -------------------------------------------------------------------------
@@ -631,9 +619,7 @@ public final class TiffPyramidWriter implements AutoCloseable {
 
    private void writeAt(long pos, ByteBuffer buf) throws IOException {
       buf.rewind();
-      while (buf.hasRemaining()) {
-         pos += channel.write(buf, pos);
-      }
+      channel.writeFully(buf, pos);
    }
 
    /**
