@@ -159,21 +159,54 @@ public final class TiffPyramidWriter implements AutoCloseable {
     *                     the plane can be identified if the file is never finalized
     * @return the on-disk location of every level's strip
     */
-   public synchronized PlaneLocation writePlane(Object level0Pixels, int width0, int height0,
-                                                String metadataJson, String axesKey)
-         throws IOException {
-      if (finished) {
-         throw new IllegalStateException("Writer already finished: " + file);
+   public PlaneLocation writePlane(Object level0Pixels, int width0, int height0,
+                                   String metadataJson, String axesKey) throws IOException {
+      return writePlane(encode(level0Pixels, width0, height0), metadataJson, axesKey);
+   }
+
+   /**
+    * A plane prepared for writing: the pixels of every pyramid level and, when the file is
+    * compressed, each level's compressed strip. Made by {@link #encode}.
+    */
+   public static final class EncodedPlane {
+      private final Object[] pixels;
+      private final int[] width;
+      private final int[] height;
+      private final byte[][] compressed; // null when the file is uncompressed
+
+      private EncodedPlane(Object[] pixels, int[] width, int[] height, byte[][] compressed) {
+         this.pixels = pixels;
+         this.width = width;
+         this.height = height;
+         this.compressed = compressed;
       }
+   }
+
+   /**
+    * Do the CPU work of writing a plane (downsampling it into the pyramid levels and compressing
+    * them) without touching the file. This is safe to call from any thread, so several planes
+    * can be prepared in parallel; {@link #writePlane(EncodedPlane, String, String)} then only
+    * appends the result.
+    *
+    * @param level0Pixels full-resolution primitive pixel array; must not change until written
+    */
+   public EncodedPlane encode(Object level0Pixels, int width0, int height0) {
+      return encode(level0Pixels, width0, height0, type, numLevels, compression, order);
+   }
+
+   /**
+    * As {@link #encode(Object, int, int)}, for a writer that will be created with these
+    * settings (so a plane can be prepared before its file exists).
+    */
+   public static EncodedPlane encode(Object level0Pixels, int width0, int height0,
+                                     PixelType type, int numLevels, Compression compression,
+                                     ByteOrder order) {
+      numLevels = Math.max(1, numLevels);
       if ((long) width0 * height0 * type.bytesPerPixelPacked() > MAX_PLANE_BYTES) {
          throw new IllegalArgumentException("Plane of " + width0 + "x" + height0
                + " pixels is too large to write as a single strip; use the tiled layout.");
       }
-      if (!headerWritten) {
-         writeHeader();
-      }
-
-      // Compute pixels for every level (level 0 is the caller's array).
+      // Pixels for every level (level 0 is the caller's array).
       Object[] levelPix = new Object[numLevels];
       int[] w = new int[numLevels];
       int[] h = new int[numLevels];
@@ -185,12 +218,44 @@ public final class TiffPyramidWriter implements AutoCloseable {
          w[l] = Downsampler.downWidth(w[l - 1]);
          h[l] = Downsampler.downHeight(h[l - 1]);
       }
+      byte[][] compressed = null;
+      if (compression == Compression.DEFLATE) {
+         compressed = new byte[numLevels][];
+         for (int l = 0; l < numLevels; l++) {
+            compressed[l] = TiffPixelCodec.deflate(
+                  TiffPixelCodec.toRawBytes(levelPix[l], type, order));
+         }
+      }
+      return new EncodedPlane(levelPix, w, h, compressed);
+   }
 
-      // Encode (and optionally compress) each level's strip.
-      byte[][] strip = new byte[numLevels][];
+   /**
+    * Append a plane prepared by {@link #encode} on this writer.
+    *
+    * @param metadataJson per-image metadata JSON (may be null); embedded in a private tag
+    * @param axesKey      the plane's serialized axes (may be null); embedded in a private tag so
+    *                     the plane can be identified if the file is never finalized
+    * @return the on-disk location of every level's strip
+    */
+   public synchronized PlaneLocation writePlane(EncodedPlane plane, String metadataJson,
+                                                String axesKey) throws IOException {
+      if (finished) {
+         throw new IllegalStateException("Writer already finished: " + file);
+      }
+      if (plane.pixels.length != numLevels) {
+         throw new IllegalArgumentException("Plane was encoded for another writer");
+      }
+      if (!headerWritten) {
+         writeHeader();
+      }
+      final int[] w = plane.width;
+      final int[] h = plane.height;
+      // Byte length of each level's strip. Uncompressed pixels are copied straight from their
+      // arrays into the output buffer, with no intermediate byte array.
+      final int[] stripLen = new int[numLevels];
       for (int l = 0; l < numLevels; l++) {
-         byte[] raw = TiffPixelCodec.toRawBytes(levelPix[l], type, order);
-         strip[l] = compression == Compression.DEFLATE ? TiffPixelCodec.deflate(raw) : raw;
+         stripLen[l] = plane.compressed != null ? plane.compressed[l].length
+               : TiffPixelCodec.rawByteCount(type, w[l] * h[l]);
       }
 
       final boolean firstPlane = !headerPatchedFirstIfd();
@@ -227,13 +292,13 @@ public final class TiffPyramidWriter implements AutoCloseable {
       long[] stripOff = new long[numLevels];
       long[] subIfdOff = new long[Math.max(0, numLevels - 1)];
       stripOff[0] = pos;
-      pos += pad2(strip[0].length);
+      pos += pad2(stripLen[0]);
       long subIfdSize = ifdBytes(SUB_IFD_ENTRIES);
       for (int l = 1; l < numLevels; l++) {
          subIfdOff[l - 1] = pos;
          pos += subIfdSize;
          stripOff[l] = pos;
-         pos += pad2(strip[l].length);
+         pos += pad2(stripLen[l]);
       }
       long unitEnd = pos;
 
@@ -246,7 +311,7 @@ public final class TiffPyramidWriter implements AutoCloseable {
       ByteBuffer buf = ByteBuffer.allocate((int) (unitEnd - base)).order(order);
 
       long imageDescEntryAbs = writeLevel0Ifd(buf, (int) (level0IfdOff - base), n0, firstPlane,
-            w[0], h[0], stripOff[0], strip[0].length, softwareOff, metaOff, metaBytes,
+            w[0], h[0], stripOff[0], stripLen[0], softwareOff, metaOff, metaBytes,
             axesOff, axesBytes, subArrayOff, subIfdOff, base);
 
       putBytes(buf, (int) (softwareOff - base), softwareBytes);
@@ -262,11 +327,11 @@ public final class TiffPyramidWriter implements AutoCloseable {
             buf.putLong(p + l * 8, subIfdOff[l]);
          }
       }
-      putBytes(buf, (int) (stripOff[0] - base), strip[0]);
+      putStrip(buf, (int) (stripOff[0] - base), plane, 0);
       for (int l = 1; l < numLevels; l++) {
          writeSubIfd(buf, (int) (subIfdOff[l - 1] - base), w[l], h[l], stripOff[l],
-               strip[l].length, l);
-         putBytes(buf, (int) (stripOff[l] - base), strip[l]);
+               stripLen[l], l);
+         putStrip(buf, (int) (stripOff[l] - base), plane, l);
       }
 
       // ---- Write the unit and patch the previous plane's next-IFD pointer ----
@@ -287,7 +352,7 @@ public final class TiffPyramidWriter implements AutoCloseable {
       PlaneLocation loc = new PlaneLocation(numLevels);
       for (int l = 0; l < numLevels; l++) {
          loc.offset[l] = stripOff[l];
-         loc.byteCount[l] = strip[l].length;
+         loc.byteCount[l] = stripLen[l];
          loc.width[l] = w[l];
          loc.height[l] = h[l];
       }
@@ -590,8 +655,17 @@ public final class TiffPyramidWriter implements AutoCloseable {
    }
 
    private static void putBytes(ByteBuffer buf, int at, byte[] data) {
-      for (int i = 0; i < data.length; i++) {
-         buf.put(at + i, data[i]);
+      ByteBuffer view = buf.duplicate();
+      view.position(at);
+      view.put(data);
+   }
+
+   /** Copy one level's strip (compressed bytes, or the pixels themselves) into the buffer. */
+   private void putStrip(ByteBuffer buf, int at, EncodedPlane plane, int level) {
+      if (plane.compressed != null) {
+         putBytes(buf, at, plane.compressed[level]);
+      } else {
+         TiffPixelCodec.putRaw(buf, at, plane.pixels[level], type, order);
       }
    }
 
