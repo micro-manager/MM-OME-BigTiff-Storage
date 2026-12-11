@@ -30,7 +30,8 @@ runnable example under `src/test/.../examples/`).
   covering tiles at the requested pyramid level. Emits standard tiled OME-TIFF (tags 322–325).
 - **Concurrent read-while-write**: reads during acquisition are served from an in-memory
   write-pending buffer, then from disk via positioned channel reads; downsampled levels of a
-  still-queued image are synthesized on demand so every level is readable immediately.
+  still-queued image are synthesized on demand so every level is readable immediately. (In
+  tiled mode only level 0 is readable during acquisition; see Limitations.)
 - **OME-XML metadata** (`Pixels`, `Channel`, per-plane `TiffData`) in the first IFD's
   `ImageDescription`, plus per-image metadata embedded in a private TIFF tag and kept in an
   append-only NDJSON sidecar for fast indexed reads.
@@ -120,9 +121,18 @@ records), and every full-resolution IFD's `SubIFDs` tag lists that plane's pyram
 ## Concurrency model
 
 A single dedicated writer thread drains a bounded queue; `putImage` returns a `Future<Void>` that
-completes when the image (and all its pyramid levels) is durably written, and a full queue blocks
-the producer (back-pressure). Writer-thread failures are surfaced via
-`checkForWritingException()`. Each plane and its whole pyramid are laid out in one in-memory
+completes when the image (and all its pyramid levels) has been written to its file, and a full
+queue blocks the producer (back-pressure). "Written" means handed to the operating system: the
+files are forced to disk when the dataset is finished, not per image. Writer-thread failures are
+surfaced via `checkForWritingException()`; after one, the writes queued behind it are abandoned
+(their futures fail) and further `putImage` calls are refused.
+
+`putImage` and `putTile` check their arguments before queueing and throw
+`IllegalArgumentException` for an image that does not fit the dataset: a pixel array of the wrong
+type or length, an image size or pixel type different from the first image, an axis the dataset
+does not have, or a negative axis position. All axes must therefore be declared in the config or
+present in the first image; to use a position axis that the first image lacks, declare it in the
+config. Each plane and its whole pyramid are laid out in one in-memory
 buffer with all offsets pre-computed and appended in a single write, so the only on-disk patch
 between planes is the previous plane's next-IFD pointer. Reads check the write-pending buffer
 first (so a just-queued image is immediately visible) and otherwise read the strip directly from
@@ -137,14 +147,15 @@ always releases the writer thread and the file handles.
 A position file becomes a valid OME-TIFF only when `finishedWriting()` writes its OME-XML. If the
 process dies first (or finalizing a file fails), the folder still holds everything that was
 written: the pixel data and IFDs of each plane, the sidecar line of each plane, and the
-descriptor from the first image.
+descriptor from the first image. Each untiled plane also carries its own axes and metadata in
+private TIFF tags, so the position files alone are enough to rebuild the index.
 
 **Reading it with this library needs no repair.** `OMEBigTiffStorage.load(...)` opens such a
 dataset and serves every plane that reached the disk, with its metadata and pyramid levels;
 `isComplete()` returns `false` to tell you it was interrupted. What cannot be recovered:
 
-- the last plane, if the crash fell between writing it and recording it in the sidecar (at most
-  one plane), and anything still in the write queue;
+- anything still in the write queue, and writes the operating system had not yet put on disk
+  if the whole machine (not just the program) went down;
 - for tiled datasets, the reduced pyramid levels: they are built by `finishedWriting()`, so only
   level 0 is available;
 - a position file that is damaged beyond its last complete plane is read up to that plane.
@@ -180,8 +191,8 @@ tile with `in.getRegion(axes, 0, col * tileW, row * tileH, tileW, tileH)` and wr
 
 Builds with a **JDK 8 toolchain** (or newer) and targets **Java 8 bytecode**
 (`maven.compiler.source/target=1.8`), so the jar is usable from Java 8 projects such as
-Micro-Manager. `mvn package` also produces a self-contained `-all` jar bundling Jackson, for
-vendoring into Micro-Manager's `3rdpartypublic/classext`.
+Micro-Manager. The jar does not bundle its one runtime dependency, Jackson
+(`jackson-databind` and its `jackson-core`/`jackson-annotations`), which must be on the classpath.
 
 ```bash
 mvn test
@@ -228,6 +239,13 @@ OMEBigTiffImage img = store.getImage(axes);   // img.pix is byte[w*h*3] interlea
 - **OME dimension model.** Axes must map to OME-TIFF's `Z`/`C`/`T` (time→T, channel→C, z/space→Z),
   at most one axis per dimension, plus the position axis (separate files). Arbitrary custom axes
   are not representable in OME-TIFF and are rejected with a clear error.
+- **Uniform planes.** Every image of a dataset has the same size and pixel type (those of the
+  first image), and an untiled plane must be under 1.5 GB uncompressed; use tiled mode beyond
+  that.
+- **No pixel size unless you set one.** Without `pixelSize(...)` the output is uncalibrated: no
+  `PhysicalSizeX/Y` in the OME-XML and no physical unit in the TIFF resolution tags.
+- **Tiled pyramids are built at the end.** The reduced levels of a tiled dataset are computed by
+  `finishedWriting()`; until then `getRegion` at level 1 and above returns empty pixels.
 - **Tiled mode is fixed-grid.** Tiled mode needs the full plane size, tile size and Z/C/T counts
   declared up front (the plane IFDs and tile-offset arrays are preallocated); these cannot grow
   after the first `putTile`. The library does not itself place camera fields onto the canvas —

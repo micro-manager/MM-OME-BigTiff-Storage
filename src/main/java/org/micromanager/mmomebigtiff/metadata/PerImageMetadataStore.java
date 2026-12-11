@@ -82,26 +82,53 @@ public final class PerImageMetadataStore implements AutoCloseable {
    }
 
    /**
+    * Build the NDJSON line for one image without writing it. Doing this before the image's
+    * pixels are written means invalid metadata JSON fails the image as a whole, rather than
+    * leaving a plane in the file with no line in the sidecar.
+    *
+    * @param axes         the axes map (stored for round-trip)
+    * @param metadataJson per-image metadata JSON (may be null)
+    * @throws UncheckedIOException if {@code metadataJson} is not valid JSON
+    */
+   public String formatLine(Map<String, Object> axes, String metadataJson) {
+      try {
+         Map<String, Object> line = new java.util.LinkedHashMap<>();
+         line.put("axes", axes);
+         line.put("meta", metadataJson == null ? null : MAPPER.readTree(metadataJson));
+         return MAPPER.writeValueAsString(line);
+      } catch (IOException e) {
+         throw new UncheckedIOException("Per-image metadata is not valid JSON", e);
+      }
+   }
+
+   /** Append a line built by {@link #formatLine} to the sidecar; no-op in read-only mode. */
+   public synchronized void appendLine(String line) {
+      if (writer == null) {
+         return;
+      }
+      try {
+         writer.write(line);
+         writer.newLine();
+         writer.flush();
+      } catch (IOException e) {
+         throw new UncheckedIOException(e);
+      }
+   }
+
+   /**
     * Append one NDJSON line to the sidecar. Safe to call from a single writer thread while
     * readers use {@link #get}; no-op in read-only mode.
     *
     * @param axes         the axes map (stored for round-trip)
     * @param metadataJson per-image metadata JSON (may be null)
     */
-   public synchronized void append(Map<String, Object> axes, String metadataJson) {
-      if (writer == null) {
-         return;
-      }
-      try {
-         Map<String, Object> line = new java.util.LinkedHashMap<>();
-         line.put("axes", axes);
-         line.put("meta", metadataJson == null ? null : MAPPER.readTree(metadataJson));
-         writer.write(MAPPER.writeValueAsString(line));
-         writer.newLine();
-         writer.flush();
-      } catch (IOException e) {
-         throw new UncheckedIOException(e);
-      }
+   public void append(Map<String, Object> axes, String metadataJson) {
+      appendLine(formatLine(axes, metadataJson));
+   }
+
+   /** Forget an image recorded with {@link #put} whose write failed. */
+   public void remove(String axesKey) {
+      byKey.remove(axesKey);
    }
 
    /** Metadata JSON for the given key, or null if none recorded. */

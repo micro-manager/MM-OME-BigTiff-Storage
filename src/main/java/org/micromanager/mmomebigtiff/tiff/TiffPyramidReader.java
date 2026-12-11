@@ -5,9 +5,14 @@ import org.w3c.dom.Document;
 import org.w3c.dom.Element;
 import org.w3c.dom.Node;
 import org.w3c.dom.NodeList;
+import org.xml.sax.ErrorHandler;
+import org.xml.sax.SAXException;
+import org.xml.sax.SAXParseException;
 
+import javax.xml.XMLConstants;
 import javax.xml.parsers.DocumentBuilder;
 import javax.xml.parsers.DocumentBuilderFactory;
+import javax.xml.parsers.ParserConfigurationException;
 import java.io.ByteArrayInputStream;
 import java.io.EOFException;
 import java.io.IOException;
@@ -23,8 +28,8 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * Reopens an existing pyramidal OME-BigTIFF file written by {@link TiffPyramidWriter} (or any
- * Bio-Formats-style pyramidal OME-TIFF using SubIFDs), reconstructing:
+ * Reopens an existing pyramidal OME-BigTIFF file written by {@link TiffPyramidWriter} or
+ * {@link TiledTiffWriter}, reconstructing:
  *
  * <ul>
  *   <li>the pixel type, byte order and Z/C/T sizes from the first IFD's OME-XML;</li>
@@ -33,6 +38,10 @@ import java.util.Map;
  *   <li>the mapping from each {@code (z,c,t)} coordinate to its {@link PlaneLocation}, from the
  *       OME-XML {@code TiffData} records.</li>
  * </ul>
+ *
+ * <p>This is not a general TIFF reader: it understands the layouts those writers produce (one
+ * strip per untiled plane, or tiles; uncompressed or Deflate; pyramid levels in SubIFDs). Files
+ * from other software open only if they keep to that subset.
  *
  * <p><b>Un-finalized files.</b> The OME-XML is only written when the writer finishes, so a file
  * left behind by a crash or a failed finish has intact planes but no usable OME-XML. Such a file
@@ -59,11 +68,17 @@ public final class TiffPyramidReader implements AutoCloseable {
    private final Map<String, PlaneLocation> byZct;
    private final List<PlaneLocation> planesByIfd;
    private final boolean finalized;
+   private final boolean deflate;
+   // Un-finalized files only: each plane's axes key (private tag 65001) and the file position
+   // and length of its metadata JSON (private tag 65000), by IFD index.
+   private final List<String> axesKeys;
+   private final List<long[]> metadataLocs;
 
    private TiffPyramidReader(RandomAccessFile raf, FileChannel channel, ByteOrder order,
                              PixelType type, int sizeX, int sizeY, int sizeZ, int sizeC, int sizeT,
                              int numLevels, Map<String, PlaneLocation> byZct,
-                             List<PlaneLocation> planesByIfd, boolean finalized) {
+                             List<PlaneLocation> planesByIfd, boolean finalized, boolean deflate,
+                             List<String> axesKeys, List<long[]> metadataLocs) {
       this.raf = raf;
       this.channel = channel;
       this.order = order;
@@ -77,6 +92,46 @@ public final class TiffPyramidReader implements AutoCloseable {
       this.byZct = byZct;
       this.planesByIfd = planesByIfd;
       this.finalized = finalized;
+      this.deflate = deflate;
+      this.axesKeys = axesKeys;
+      this.metadataLocs = metadataLocs;
+   }
+
+   /**
+    * The serialized axes of the plane in the given top-level IFD, as embedded by the writer, or
+    * null. Only available for un-finalized files (a finalized file has the OME-XML mapping).
+    */
+   public String axesKeyByIfd(int ifd) {
+      return ifd >= 0 && ifd < axesKeys.size() ? axesKeys.get(ifd) : null;
+   }
+
+   /**
+    * The per-image metadata JSON embedded with the plane in the given top-level IFD, or null.
+    * Only available for un-finalized files; read from the file on each call.
+    */
+   public String metadataByIfd(int ifd) throws IOException {
+      long[] loc = ifd >= 0 && ifd < metadataLocs.size() ? metadataLocs.get(ifd) : null;
+      if (loc == null) {
+         return null;
+      }
+      return trimmedString(read(channel, loc[0], loc[1]).array());
+   }
+
+   /** Read one pyramid level of a plane, decompressing as the file's Compression tag says. */
+   public Object readLevel(PlaneLocation loc, int level) throws IOException {
+      return readLevel(loc, level, deflate);
+   }
+
+   /** Read one tile of a tiled plane's level, decompressing as the file's tags say. */
+   public Object readTile(PlaneLocation loc, int level, int tileCol, int tileRow)
+         throws IOException {
+      return readTile(loc, level, tileCol, tileRow, deflate);
+   }
+
+   /** Read a region of a tiled plane's level, decompressing as the file's tags say. */
+   public Object readRegion(PlaneLocation loc, int level, long x, long y, int w, int h)
+         throws IOException {
+      return readRegion(loc, level, x, y, w, h, deflate);
    }
 
    /**
@@ -137,15 +192,7 @@ public final class TiffPyramidReader implements AutoCloseable {
    /** Read one pyramid level of a plane into a primitive pixel array. */
    public Object readLevel(PlaneLocation loc, int level, boolean deflate) throws IOException {
       int numPixels = loc.width[level] * loc.height[level];
-      ByteBuffer bb = ByteBuffer.allocate((int) loc.byteCount[level]);
-      long off = loc.offset[level];
-      while (bb.hasRemaining()) {
-         int n = channel.read(bb, off + bb.position());
-         if (n < 0) {
-            break;
-         }
-      }
-      byte[] onDisk = bb.array();
+      byte[] onDisk = TiffUtil.readFully(channel, loc.offset[level], loc.byteCount[level]);
       byte[] raw = deflate
             ? TiffPixelCodec.inflate(onDisk, TiffPixelCodec.rawByteCount(type, numPixels))
             : onDisk;
@@ -164,14 +211,7 @@ public final class TiffPyramidReader implements AutoCloseable {
          return TiffPixelCodec.fromRawBytes(new byte[TiffPixelCodec.rawByteCount(type, numPixels)],
                type, order, numPixels);
       }
-      ByteBuffer bb = ByteBuffer.allocate((int) count);
-      while (bb.hasRemaining()) {
-         int n = channel.read(bb, off + bb.position());
-         if (n < 0) {
-            break;
-         }
-      }
-      byte[] onDisk = bb.array();
+      byte[] onDisk = TiffUtil.readFully(channel, off, count);
       byte[] raw = deflate
             ? TiffPixelCodec.inflate(onDisk, TiffPixelCodec.rawByteCount(type, numPixels))
             : onDisk;
@@ -234,6 +274,8 @@ public final class TiffPyramidReader implements AutoCloseable {
          }
 
          List<PlaneLocation> planesByIfd = new ArrayList<>();
+         List<String> axesKeys = new ArrayList<>();
+         List<long[]> metadataLocs = new ArrayList<>();
          Ome ome = null;
          Ifd firstIfdEntry = null;
          long ifdOff = firstIfd;
@@ -241,7 +283,9 @@ public final class TiffPyramidReader implements AutoCloseable {
             PlaneLocation loc;
             Ifd ifd;
             try {
-               ifd = readIfd(channel, ifdOff, order, bigTiff);
+               // The private per-plane tags are only needed when there is no OME-XML; that is
+               // known once the first IFD has been read.
+               ifd = readIfd(channel, ifdOff, order, bigTiff, firstIfdEntry == null || ome == null);
                if (firstIfdEntry == null) {
                   firstIfdEntry = ifd;
                   ome = tryParseOme(ifd.imageDescription);
@@ -256,6 +300,10 @@ public final class TiffPyramidReader implements AutoCloseable {
                break;
             }
             planesByIfd.add(loc);
+            if (ome == null) {
+               axesKeys.add(ifd.axesKey);
+               metadataLocs.add(ifd.metaPos < 0 ? null : new long[]{ifd.metaPos, ifd.metaCount});
+            }
             if (planesByIfd.size() > MAX_PLANES) {
                throw new IOException("IFD chain does not terminate in " + file);
             }
@@ -263,6 +311,12 @@ public final class TiffPyramidReader implements AutoCloseable {
          }
 
          boolean finalized = ome != null;
+         int compression = firstIfdEntry == null ? 1 : firstIfdEntry.compression;
+         if (compression != 1 && compression != 8 && compression != 32946) {
+            throw new IOException("Unsupported TIFF compression " + compression + " in " + file
+                  + " (only uncompressed and Deflate are supported)");
+         }
+         boolean deflate = compression != 1;
          Map<String, PlaneLocation> byZct = new HashMap<>();
          PixelType type;
          int sizeX;
@@ -292,7 +346,7 @@ public final class TiffPyramidReader implements AutoCloseable {
          int numLevels = planesByIfd.isEmpty() ? 1 : planesByIfd.get(0).numLevels();
 
          return new TiffPyramidReader(raf, channel, order, type, sizeX, sizeY, sizeZ, sizeC,
-               sizeT, numLevels, byZct, planesByIfd, finalized);
+               sizeT, numLevels, byZct, planesByIfd, finalized, deflate, axesKeys, metadataLocs);
       } catch (IOException e) {
          channel.close();
          raf.close();
@@ -350,7 +404,7 @@ public final class TiffPyramidReader implements AutoCloseable {
       levels.add(ifd);
       if (withPyramid) {
          for (long subOff : ifd.subIfds) {
-            levels.add(readIfd(channel, subOff, order, bigTiff));
+            levels.add(readIfd(channel, subOff, order, bigTiff, false));
          }
       }
       if (ifd.tileWidth > 0) {
@@ -398,10 +452,15 @@ public final class TiffPyramidReader implements AutoCloseable {
       int bitsPerSample = 16;
       int samplesPerPixel = 1;
       int sampleFormat = PixelType.SAMPLE_FORMAT_UINT;
+      int compression = 1;
+      // Private per-plane tags: axes key (65001) and where the metadata JSON (65000) lives.
+      String axesKey;
+      long metaPos = -1;
+      long metaCount;
    }
 
-   private static Ifd readIfd(FileChannel channel, long off, ByteOrder order, boolean bigTiff)
-         throws IOException {
+   private static Ifd readIfd(FileChannel channel, long off, ByteOrder order, boolean bigTiff,
+                              boolean readPrivateTags) throws IOException {
       Ifd ifd = new Ifd();
       long numEntries;
       int entrySize;
@@ -436,6 +495,24 @@ public final class TiffPyramidReader implements AutoCloseable {
                break;
             case 258: // first value only; inline for up to 4 SHORTs (BigTIFF) / 2 (classic)
                ifd.bitsPerSample = entries.getShort(valuePos) & 0xFFFF;
+               break;
+            case 259:
+               ifd.compression = (int) readScalar(channel, entries, valuePos, type, order,
+                     bigTiff);
+               break;
+            case 65000:
+               if (readPrivateTags && type == 2 && count > 0) {
+                  ifd.metaCount = count;
+                  // Short strings are stored inline in the entry's value field.
+                  ifd.metaPos = count <= (bigTiff ? 8 : 4) ? entriesStart + valuePos
+                        : (bigTiff ? entries.getLong(valuePos)
+                              : (entries.getInt(valuePos) & 0xFFFFFFFFL));
+               }
+               break;
+            case 65001:
+               if (readPrivateTags && type == 2) {
+                  ifd.axesKey = readAscii(channel, entries, valuePos, count, order, bigTiff);
+               }
                break;
             case 277:
                ifd.samplesPerPixel = (int) readScalar(channel, entries, valuePos, type, order,
@@ -535,6 +612,11 @@ public final class TiffPyramidReader implements AutoCloseable {
                : (entries.getInt(valuePos) & 0xFFFFFFFFL);
          bytes = read(channel, dataOff, count).array();
       }
+      return trimmedString(bytes);
+   }
+
+   /** Decode a TIFF ASCII value, dropping its NUL terminator(s). */
+   private static String trimmedString(byte[] bytes) {
       int len = bytes.length;
       while (len > 0 && bytes[len - 1] == 0) {
          len--;
@@ -577,7 +659,36 @@ public final class TiffPyramidReader implements AutoCloseable {
       try {
          DocumentBuilderFactory f = DocumentBuilderFactory.newInstance();
          f.setNamespaceAware(false);
+         // The XML comes from a file that may not be ours: no DTDs, no external entities.
+         f.setExpandEntityReferences(false);
+         f.setXIncludeAware(false);
+         for (String feature : new String[]{
+               XMLConstants.FEATURE_SECURE_PROCESSING,
+               "http://apache.org/xml/features/disallow-doctype-decl"}) {
+            try {
+               f.setFeature(feature, true);
+            } catch (ParserConfigurationException unsupported) {
+               // a parser without this feature; the settings above still apply
+            }
+         }
          DocumentBuilder db = f.newDocumentBuilder();
+         // Report problems as exceptions only; the default handler also prints to stderr.
+         db.setErrorHandler(new ErrorHandler() {
+            @Override
+            public void warning(SAXParseException e) {
+               // not a reason to reject the description
+            }
+
+            @Override
+            public void error(SAXParseException e) throws SAXException {
+               throw e;
+            }
+
+            @Override
+            public void fatalError(SAXParseException e) throws SAXException {
+               throw e;
+            }
+         });
          Document doc = db.parse(new ByteArrayInputStream(xml.getBytes(StandardCharsets.UTF_8)));
          Element pixels = firstElement(doc.getElementsByTagName("Pixels"));
          if (pixels == null) {

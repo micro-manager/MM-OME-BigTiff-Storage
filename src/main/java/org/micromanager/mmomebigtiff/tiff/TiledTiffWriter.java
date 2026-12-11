@@ -74,7 +74,8 @@ public final class TiledTiffWriter implements AutoCloseable {
    private final long canvasH;
    private final Compression compression;
    private final byte[] softwareBytes;
-   private final double pixelsPerCm;
+   private final double pixelsPerCmX; // 0 = pixel size unknown
+   private final double pixelsPerCmY;
 
    private final RandomAccessFile raf;
    private final FileChannel channel;
@@ -94,10 +95,23 @@ public final class TiledTiffWriter implements AutoCloseable {
    private long writePos;      // next free file offset (start of / within the tile-data region)
    private boolean finished;
 
+   /** Create a writer for square pixels of {@code pixelSizeUm} micrometres (&lt;= 0: unknown). */
    public TiledTiffWriter(Path file, PixelType type, long canvasWidth, long canvasHeight,
                           int tileWidth, int tileHeight, int numLevels, int numPlanes,
                           Compression compression, ByteOrder order, double pixelSizeUm)
          throws IOException {
+      this(file, type, canvasWidth, canvasHeight, tileWidth, tileHeight, numLevels, numPlanes,
+            compression, order, pixelSizeUm, pixelSizeUm);
+   }
+
+   /**
+    * @param pixelSizeXUm pixel width in micrometres, or &lt;= 0 if unknown
+    * @param pixelSizeYUm pixel height in micrometres, or &lt;= 0 if unknown
+    */
+   public TiledTiffWriter(Path file, PixelType type, long canvasWidth, long canvasHeight,
+                          int tileWidth, int tileHeight, int numLevels, int numPlanes,
+                          Compression compression, ByteOrder order, double pixelSizeXUm,
+                          double pixelSizeYUm) throws IOException {
       if (canvasWidth <= 0 || canvasHeight <= 0) {
          throw new IllegalArgumentException("canvas dimensions must be positive");
       }
@@ -118,7 +132,8 @@ public final class TiledTiffWriter implements AutoCloseable {
       this.compression = compression == null ? Compression.NONE : compression;
       this.order = order == null ? ByteOrder.LITTLE_ENDIAN : order;
       this.softwareBytes = asciiz(Version.SOFTWARE);
-      this.pixelsPerCm = pixelSizeUm > 0 ? 1.0e4 / pixelSizeUm : 1.0e4;
+      this.pixelsPerCmX = TiffUtil.pixelsPerCm(pixelSizeXUm);
+      this.pixelsPerCmY = TiffUtil.pixelsPerCm(pixelSizeYUm);
 
       this.levelW = new long[this.numLevels];
       this.levelH = new long[this.numLevels];
@@ -229,14 +244,7 @@ public final class TiledTiffWriter implements AutoCloseable {
          return TiffPixelCodec.fromRawBytes(new byte[TiffPixelCodec.rawByteCount(type, numPixels)],
                type, order, numPixels);
       }
-      ByteBuffer bb = ByteBuffer.allocate((int) count);
-      while (bb.hasRemaining()) {
-         int n = channel.read(bb, off + bb.position());
-         if (n < 0) {
-            break;
-         }
-      }
-      byte[] onDisk = bb.array();
+      byte[] onDisk = TiffUtil.readFully(channel, off, count);
       byte[] raw = compression == Compression.DEFLATE
             ? TiffPixelCodec.inflate(onDisk, TiffPixelCodec.rawByteCount(type, numPixels))
             : onDisk;
@@ -462,9 +470,9 @@ public final class TiledTiffWriter implements AutoCloseable {
          e = entryOffset(buf, e, TAG_IMAGE_DESCRIPTION, TYPE_ASCII, 1, 0);
       }
       e = entryShort(buf, e, TAG_SAMPLES_PER_PIXEL, type.samplesPerPixel());
-      e = entryRational(buf, e, TAG_X_RESOLUTION, resNumerator(level), 1);
-      e = entryRational(buf, e, TAG_Y_RESOLUTION, resNumerator(level), 1);
-      e = entryShort(buf, e, TAG_RESOLUTION_UNIT, 3);
+      e = entryResolution(buf, e, TAG_X_RESOLUTION, pixelsPerCmX, level);
+      e = entryResolution(buf, e, TAG_Y_RESOLUTION, pixelsPerCmY, level);
+      e = entryShort(buf, e, TAG_RESOLUTION_UNIT, resolutionUnit());
       e = entryOffset(buf, e, TAG_SOFTWARE, TYPE_ASCII, softwareBytes.length, softwarePos);
       e = entryLong(buf, e, TAG_TILE_WIDTH, tileW);
       e = entryLong(buf, e, TAG_TILE_LENGTH, tileH);
@@ -503,9 +511,19 @@ public final class TiledTiffWriter implements AutoCloseable {
       writeAt(at, buf);
    }
 
-   private long resNumerator(int level) {
-      long n = Math.round(pixelsPerCm / Math.pow(2, level));
-      return n <= 0 ? 1 : n;
+   /** Both axes must be calibrated for the resolution tags to carry a physical unit. */
+   private boolean calibrated() {
+      return pixelsPerCmX > 0 && pixelsPerCmY > 0;
+   }
+
+   private int entryResolution(ByteBuffer buf, int at, int tag, double pixelsPerCm, int level) {
+      long[] r = TiffUtil.resolution(calibrated() ? pixelsPerCm : 0, level);
+      return entryRational(buf, at, tag, r[0], r[1]);
+   }
+
+   /** TIFF ResolutionUnit: 3 = centimetre, 1 = no absolute unit (pixel size not known). */
+   private int resolutionUnit() {
+      return calibrated() ? 3 : 1;
    }
 
    // For a 1-tile level, TileOffsets/TileByteCounts are stored inline in the IFD entry's value

@@ -24,9 +24,14 @@ public final class OMEBigTiffStorageConfig {
    /** Name of the axis that maps to separate OME-BigTIFF files (one file per position). */
    private String positionAxis = "position";
 
-   /** Physical pixel size for the y and x axes (in {@link #spatialUnit}). */
+   /**
+    * Physical pixel size for the y and x axes (in {@link #spatialUnit}). Until one is set with
+    * {@link #pixelSize}, the dataset is written as uncalibrated: no physical size in the OME-XML
+    * and no physical unit in the TIFF resolution tags.
+    */
    private double pixelSizeY = 1.0;
    private double pixelSizeX = 1.0;
+   private boolean pixelSizeSet;
    private String spatialUnit = "micrometer";
 
    private Compression compression = Compression.NONE;
@@ -49,7 +54,7 @@ public final class OMEBigTiffStorageConfig {
    private int tileWidth = 512;
    private int tileHeight = 512;
 
-   /** If true, {@code putImage} auto-computes and writes all pyramid levels by 2x2 averaging. */
+   /** Has no effect; see {@link #autoDownsample(boolean)}. */
    private boolean autoDownsample = true;
 
    /** Bounded size of the writer queue; a full queue applies back-pressure to producers. */
@@ -87,15 +92,19 @@ public final class OMEBigTiffStorageConfig {
    }
 
    public OMEBigTiffStorageConfig pixelSize(double sizeYAndX) {
-      this.pixelSizeY = sizeYAndX;
-      this.pixelSizeX = sizeYAndX;
-      return this;
+      return pixelSize(sizeYAndX, sizeYAndX);
    }
 
    public OMEBigTiffStorageConfig pixelSize(double sizeY, double sizeX) {
       this.pixelSizeY = sizeY;
       this.pixelSizeX = sizeX;
+      this.pixelSizeSet = true;
       return this;
+   }
+
+   /** Whether a pixel size was given; if not, the output carries no spatial calibration. */
+   public boolean isPixelSizeSet() {
+      return pixelSizeSet;
    }
 
    public String getSpatialUnit() {
@@ -128,10 +137,20 @@ public final class OMEBigTiffStorageConfig {
       return this;
    }
 
+   /**
+    * @deprecated has no effect: pyramid levels are always computed by the library, since there
+    *     is no API for supplying them.
+    */
+   @Deprecated
    public boolean isAutoDownsample() {
       return autoDownsample;
    }
 
+   /**
+    * @deprecated has no effect: pyramid levels are always computed by the library, since there
+    *     is no API for supplying them.
+    */
+   @Deprecated
    public OMEBigTiffStorageConfig autoDownsample(boolean autoDownsample) {
       this.autoDownsample = autoDownsample;
       return this;
