@@ -102,7 +102,7 @@ You should see a `.asc` signature generated next to each artifact
 mvn -Prelease clean deploy
 ```
 
-This builds the jar, sources jar, javadoc jar, and the shaded `-all` jar; signs them all
+This builds the jar, sources jar and javadoc jar; signs them all
 with GPG; and uploads a deployment bundle to the Central Portal.
 
 ### 4. Publish from the Portal
