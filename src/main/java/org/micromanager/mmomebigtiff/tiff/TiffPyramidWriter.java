@@ -282,9 +282,9 @@ public final class TiffPyramidWriter implements AutoCloseable {
          bb.flip();
          writeAt(writePos, bb);
          writePos = descOff + descBytes.length;
-         // Patch the ImageDescription entry: count (at +4, LONG8) and value/offset (at +12, LONG8).
-         patchLong(imageDescEntryLoc + 4, descBytes.length);
-         patchLong(imageDescEntryLoc + 12, descOff);
+         // Make the OME-XML durable before the entry that points at it.
+         channel.force(false);
+         patchImageDescription(imageDescEntryLoc, descBytes.length, descOff);
       }
       // The last plane's next-IFD pointer already holds 0 (buffers are zero-initialised).
       channel.force(true);
@@ -486,6 +486,18 @@ public final class TiffPyramidWriter implements AutoCloseable {
       while (buf.hasRemaining()) {
          pos += channel.write(buf, pos);
       }
+   }
+
+   /**
+    * Point the first IFD's ImageDescription entry at the OME-XML. Count (entry +4) and offset
+    * (entry +12) are adjacent and written together, so an interrupted finish leaves either the
+    * empty placeholder or the complete entry, never a count without its offset.
+    */
+   private void patchImageDescription(long entryLoc, long count, long offset) throws IOException {
+      ByteBuffer b = ByteBuffer.allocate(16).order(order);
+      b.putLong(0, count);
+      b.putLong(8, offset);
+      writeAt(entryLoc + 4, b);
    }
 
    private void patchLong(long loc, long value) throws IOException {

@@ -18,6 +18,7 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -67,9 +68,12 @@ public final class OMEBigTiffStorage implements MultiresOMEBigTiffAPI {
    private volatile Exception writingException;
 
    // Per-position TIFF writers/readers and plane index.
-   private final Map<Integer, TiffPyramidWriter> writers = new ConcurrentHashMap<>();
-   private final Map<Integer, TiledTiffWriter> tiledWriters = new ConcurrentHashMap<>();
+   // (The two writer maps are package-private so tests can close a channel to simulate a crash.)
+   final Map<Integer, TiffPyramidWriter> writers = new ConcurrentHashMap<>();
+   final Map<Integer, TiledTiffWriter> tiledWriters = new ConcurrentHashMap<>();
    private final Map<Integer, TiffPyramidReader> readers = new ConcurrentHashMap<>();
+   // Positions whose file exists but could not be opened on load (skipped, not retried).
+   private final Set<Integer> unreadablePositions = ConcurrentHashMap.newKeySet();
    // Axes keys whose per-image metadata has already been appended to the sidecar (a tiled plane
    // is written as many putTile calls but must appear once in the sidecar / axes set).
    private final Set<String> appendedMeta = ConcurrentHashMap.newKeySet();
@@ -110,6 +114,8 @@ public final class OMEBigTiffStorage implements MultiresOMEBigTiffAPI {
    private volatile int declT = 1;
 
    private volatile boolean finished;
+   // False once a position file is known not to be finalized (see isComplete()).
+   private volatile boolean complete = true;
    private final boolean readOnly;
 
    private static final class Pending {
@@ -614,7 +620,9 @@ public final class OMEBigTiffStorage implements MultiresOMEBigTiffAPI {
          return true;
       }
       Map<String, PlaneLocation> byKey = planeIndex.get(posIndexOf(axes));
-      return byKey != null && byKey.containsKey(axesKey);
+      PlaneLocation loc = byKey == null ? null : byKey.get(axesKey);
+      // A plane of a file that was never finalized may hold fewer levels than the dataset.
+      return loc != null && level < loc.numLevels();
    }
 
    @Override
@@ -664,25 +672,77 @@ public final class OMEBigTiffStorage implements MultiresOMEBigTiffAPI {
       }
    }
 
+   /**
+    * Whether every position file of this dataset is a finalized OME-TIFF. False for a dataset
+    * loaded after an interrupted acquisition (a crash, or a {@link #finishedWriting} that failed),
+    * or one with a position file that is missing or unreadable. Such a dataset is still readable:
+    * every plane that reached the disk is served, but its un-finalized files are not valid
+    * OME-TIFF for other software (see "Recovering an interrupted acquisition" in the README).
+    */
+   public boolean isComplete() {
+      return complete;
+   }
+
+   /**
+    * Finalize every position file and write the descriptor. A failure on one position does not
+    * stop the others: all are attempted, then the first failure is thrown with any further ones
+    * attached as suppressed exceptions. The dataset is finished (no longer writable) either way,
+    * and a position that could not be finalized remains readable through {@link #load}.
+    */
    @Override
    public void finishedWriting() {
       if (readOnly || finished) {
          return;
       }
       Future<Void> f = submitWrite(() -> {
+         Exception failure = null;
          for (Map.Entry<Integer, TiffPyramidWriter> e : writers.entrySet()) {
-            byte[] omeXml = buildOmeXml(e.getKey()).getBytes(StandardCharsets.UTF_8);
-            e.getValue().finish(omeXml);
+            try {
+               e.getValue().finish(buildOmeXml(e.getKey()).getBytes(StandardCharsets.UTF_8));
+            } catch (Exception ex) {
+               failure = collect(failure, new IOException("Failed to finalize "
+                     + e.getValue().getFile().getFileName(), ex));
+            }
          }
          for (Map.Entry<Integer, TiledTiffWriter> e : tiledWriters.entrySet()) {
-            byte[] omeXml = buildOmeXml(e.getKey()).getBytes(StandardCharsets.UTF_8);
-            e.getValue().finish(omeXml);
+            try {
+               e.getValue().finish(buildOmeXml(e.getKey()).getBytes(StandardCharsets.UTF_8));
+            } catch (Exception ex) {
+               failure = collect(failure, new IOException("Failed to finalize "
+                     + e.getValue().getFile().getFileName(), ex));
+            }
          }
-         writeDescriptor();
+         try {
+            writeDescriptor();
+         } catch (Exception ex) {
+            failure = collect(failure, ex);
+         }
+         if (failure != null) {
+            throw failure;
+         }
          return null;
       });
-      awaitWrite(f);
+      try {
+         f.get();
+      } catch (InterruptedException e) {
+         // Leave the dataset unfinished: the writer thread may still be finalizing files.
+         Thread.currentThread().interrupt();
+         throw new RuntimeException("Interrupted while waiting for pending writes", e);
+      } catch (ExecutionException e) {
+         // Everything that could be finalized has been; do not try again on close().
+         finished = true;
+         complete = false;
+         throw new RuntimeException("Failed to finalize dataset at " + root, e.getCause());
+      }
       finished = true;
+   }
+
+   private static Exception collect(Exception first, Exception next) {
+      if (first == null) {
+         return next;
+      }
+      first.addSuppressed(next);
+      return first;
    }
 
    @Override
@@ -716,21 +776,28 @@ public final class OMEBigTiffStorage implements MultiresOMEBigTiffAPI {
 
    @Override
    public void closeAndWait() throws InterruptedException {
-      if (!readOnly && !finished) {
-         finishedWriting();
-      }
-      if (writeExecutor != null) {
-         writeExecutor.shutdown();
-      }
-      perImageMeta.close();
-      for (TiffPyramidWriter w : writers.values()) {
-         w.close();
-      }
-      for (TiledTiffWriter w : tiledWriters.values()) {
-         w.close();
-      }
-      for (TiffPyramidReader r : readers.values()) {
-         r.close();
+      // Release the writer thread and every file handle even if finalizing or a close fails.
+      try {
+         if (!readOnly && !finished) {
+            finishedWriting();
+         }
+      } finally {
+         if (writeExecutor != null) {
+            writeExecutor.shutdown();
+         }
+         try {
+            perImageMeta.close();
+         } finally {
+            for (TiffPyramidWriter w : writers.values()) {
+               w.close();
+            }
+            for (TiledTiffWriter w : tiledWriters.values()) {
+               w.close();
+            }
+            for (TiffPyramidReader r : readers.values()) {
+               r.close();
+            }
+         }
       }
    }
 
@@ -770,19 +837,6 @@ public final class OMEBigTiffStorage implements MultiresOMEBigTiffAPI {
          }
       });
       return ft;
-   }
-
-   private void awaitWrite(Future<Void> f) {
-      try {
-         f.get();
-      } catch (InterruptedException e) {
-         // Must not return normally: the caller would mark the dataset finished and close the
-         // file channels while the writer thread may still be finalizing them.
-         Thread.currentThread().interrupt();
-         throw new RuntimeException("Interrupted while waiting for pending writes", e);
-      } catch (ExecutionException e) {
-         throw new RuntimeException(e.getCause());
-      }
    }
 
    private void rethrowIfWriteFailed() {
@@ -1208,18 +1262,33 @@ public final class OMEBigTiffStorage implements MultiresOMEBigTiffAPI {
          }
       }
 
-      // Open each position file and build the plane index from the sidecar's axes maps.
-      for (Map<String, Object> axesMap : getAxesSetInternal()) {
+      // Open each position file and build the plane index from the sidecar. The sidecar is walked
+      // in file order: that is the order planes were written in, which (a) re-creates the
+      // string-value indices of an interrupted acquisition, whose descriptor predates them, and
+      // (b) locates the planes of a file that was never finalized and so has no OME-XML mapping.
+      Map<Integer, Integer> linesSeen = new HashMap<>();
+      for (String axesKey : perImageMeta.loadedKeysInFileOrder()) {
+         Map<String, Object> axesMap = AxesKey.deserialize(axesKey);
          int posIndex = posIndexOf(axesMap);
+         int ordinal = linesSeen.merge(posIndex, 1, Integer::sum) - 1;
+         int[] zct = zctOf(axesMap);
          TiffPyramidReader r = readerFor(posIndex);
          if (r == null) {
+            complete = false; // position file missing or unreadable
             continue;
          }
-         int[] zct = zctOf(axesMap);
-         PlaneLocation loc = r.location(zct[0], zct[1], zct[2]);
+         PlaneLocation loc;
+         if (r.isFinalized()) {
+            loc = r.location(zct[0], zct[1], zct[2]);
+         } else {
+            complete = false;
+            // Tiled files preallocate a fixed plane grid; untiled files hold one plane per
+            // sidecar line of this position, in the same order.
+            loc = tiled ? r.locationByIfd(planeIndexOf(axesMap)) : r.locationByIfd(ordinal);
+         }
          if (loc != null) {
             planeIndex.computeIfAbsent(posIndex, k -> new ConcurrentHashMap<>())
-                  .put(AxesKey.serialize(axesMap), loc);
+                  .put(axesKey, loc);
          }
       }
 
@@ -1227,30 +1296,26 @@ public final class OMEBigTiffStorage implements MultiresOMEBigTiffAPI {
       return summary;
    }
 
-   private Set<Map<String, Object>> getAxesSetInternal() {
-      Set<Map<String, Object>> out = new HashSet<>();
-      for (String key : perImageMeta.keySet()) {
-         out.add(AxesKey.deserialize(key));
-      }
-      return out;
-   }
-
    private TiffPyramidReader readerFor(int posIndex) {
       TiffPyramidReader r = readers.get(posIndex);
       if (r != null) {
          return r;
       }
-      Path file = root.resolve(fileNameForPosition(posIndex));
-      if (!Files.exists(file)) {
+      if (unreadablePositions.contains(posIndex)) {
          return null;
       }
+      Path file = root.resolve(fileNameForPosition(posIndex));
       try {
-         r = TiffPyramidReader.open(file);
-         readers.put(posIndex, r);
-         return r;
+         if (Files.exists(file)) {
+            r = TiffPyramidReader.open(file);
+            readers.put(posIndex, r);
+            return r;
+         }
       } catch (IOException e) {
-         throw new UncheckedIOException("Failed to open " + file, e);
+         // One bad position file must not make the other positions unreadable.
       }
+      unreadablePositions.add(posIndex);
+      return null;
    }
 
    // -------------------------------------------------------------------------
