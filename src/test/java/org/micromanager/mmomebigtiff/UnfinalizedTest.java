@@ -346,4 +346,57 @@ public class UnfinalizedTest {
       }
       re.close();
    }
+
+   @Test
+   void finishedWritingFinalizesRemainingTiledPositionsAfterAFailure(@TempDir Path dir)
+         throws Exception {
+      int tile = 64;
+      int size = 2 * tile;
+      OMEBigTiffStorageConfig cfg = new OMEBigTiffStorageConfig()
+            .fullPlaneSize(size, size)
+            .tileSize(tile, tile)
+            .numResolutionLevels(2)
+            .addAxis(AxisInfo.builder("position").type(DimensionType.POSITION).build())
+            .addAxis(AxisInfo.builder("channel").type(DimensionType.CHANNEL).count(1).build());
+      OMEBigTiffStorage store = new OMEBigTiffStorage(dir.toString(), "tiledpartial", null, cfg);
+      List<Future<Void>> futures = new ArrayList<>();
+      for (int p = 0; p < 2; p++) {
+         for (int tr = 0; tr < 2; tr++) {
+            for (int tc = 0; tc < 2; tc++) {
+               futures.add(store.putTile(ramp16(tile, tile, p * 10 + tr * 2 + tc), null,
+                     axes("position", p, "channel", 0), tc, tr, false, 16));
+            }
+         }
+      }
+      awaitAll(futures);
+
+      // Position 0 cannot be finalized; position 1 still must be, pyramid included.
+      store.tiledWriters.get(0).close();
+      RuntimeException ex = assertThrows(RuntimeException.class, store::finishedWriting);
+      assertTrue(String.valueOf(ex.getCause().getMessage()).contains("tiledpartial_p0.ome.tif"),
+            "failure should name the file: " + ex.getCause());
+      assertTrue(store.isFinished());
+      assertDoesNotThrow(store::close);
+
+      String location = store.getDiskLocation();
+      try (TiffPyramidReader r0 =
+                 TiffPyramidReader.open(Paths.get(location, "tiledpartial_p0.ome.tif"));
+           TiffPyramidReader r1 =
+                 TiffPyramidReader.open(Paths.get(location, "tiledpartial_p1.ome.tif"))) {
+         assertFalse(r0.isFinalized());
+         assertTrue(r1.isFinalized());
+      }
+
+      OMEBigTiffStorage re = OMEBigTiffStorage.load(location);
+      assertFalse(re.isComplete());
+      for (int p = 0; p < 2; p++) {
+         OMEBigTiffImage region = re.getRegion(axes("position", p, "channel", 0), 0,
+               tile, tile, tile, tile); // the tile at column 1, row 1
+         assertNotNull(region, "missing position " + p);
+         assertArrayEquals(ramp16(tile, tile, p * 10 + 3), (short[]) region.pix);
+      }
+      assertFalse(re.hasImage(axes("position", 0, "channel", 0), 1));
+      assertTrue(re.hasImage(axes("position", 1, "channel", 0), 1));
+      re.close();
+   }
 }

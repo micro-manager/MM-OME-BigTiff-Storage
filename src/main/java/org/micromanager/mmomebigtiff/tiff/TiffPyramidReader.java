@@ -16,10 +16,8 @@ import javax.xml.parsers.ParserConfigurationException;
 import java.io.ByteArrayInputStream;
 import java.io.EOFException;
 import java.io.IOException;
-import java.io.RandomAccessFile;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
-import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -55,8 +53,8 @@ import java.util.Map;
  */
 public final class TiffPyramidReader implements AutoCloseable {
 
-   private final RandomAccessFile raf;
-   private final FileChannel channel;
+   // Reopens itself if a reader thread is interrupted mid-read (see ReopeningChannel).
+   private final ReopeningChannel channel;
    private final ByteOrder order;
    private final PixelType type;
    private final int sizeX;
@@ -74,12 +72,11 @@ public final class TiffPyramidReader implements AutoCloseable {
    private final List<String> axesKeys;
    private final List<long[]> metadataLocs;
 
-   private TiffPyramidReader(RandomAccessFile raf, FileChannel channel, ByteOrder order,
+   private TiffPyramidReader(ReopeningChannel channel, ByteOrder order,
                              PixelType type, int sizeX, int sizeY, int sizeZ, int sizeC, int sizeT,
                              int numLevels, Map<String, PlaneLocation> byZct,
                              List<PlaneLocation> planesByIfd, boolean finalized, boolean deflate,
                              List<String> axesKeys, List<long[]> metadataLocs) {
-      this.raf = raf;
       this.channel = channel;
       this.order = order;
       this.type = type;
@@ -114,7 +111,7 @@ public final class TiffPyramidReader implements AutoCloseable {
       if (loc == null) {
          return null;
       }
-      return trimmedString(read(channel, loc[0], loc[1]).array());
+      return trimmedString(channel.readFully(loc[0], loc[1]));
    }
 
    /** Read one pyramid level of a plane, decompressing as the file's Compression tag says. */
@@ -192,7 +189,7 @@ public final class TiffPyramidReader implements AutoCloseable {
    /** Read one pyramid level of a plane into a primitive pixel array. */
    public Object readLevel(PlaneLocation loc, int level, boolean deflate) throws IOException {
       int numPixels = loc.width[level] * loc.height[level];
-      byte[] onDisk = TiffUtil.readFully(channel, loc.offset[level], loc.byteCount[level]);
+      byte[] onDisk = channel.readFully(loc.offset[level], loc.byteCount[level]);
       byte[] raw = deflate
             ? TiffPixelCodec.inflate(onDisk, TiffPixelCodec.rawByteCount(type, numPixels))
             : onDisk;
@@ -211,7 +208,7 @@ public final class TiffPyramidReader implements AutoCloseable {
          return TiffPixelCodec.fromRawBytes(new byte[TiffPixelCodec.rawByteCount(type, numPixels)],
                type, order, numPixels);
       }
-      byte[] onDisk = TiffUtil.readFully(channel, off, count);
+      byte[] onDisk = channel.readFully(off, count);
       byte[] raw = deflate
             ? TiffPixelCodec.inflate(onDisk, TiffPixelCodec.rawByteCount(type, numPixels))
             : onDisk;
@@ -228,16 +225,7 @@ public final class TiffPyramidReader implements AutoCloseable {
 
    @Override
    public void close() {
-      try {
-         channel.close();
-      } catch (IOException ignore) {
-         // best effort
-      }
-      try {
-         raf.close();
-      } catch (IOException ignore) {
-         // best effort
-      }
+      channel.close();
    }
 
    public static String zctKey(int z, int c, int t) {
@@ -249,8 +237,7 @@ public final class TiffPyramidReader implements AutoCloseable {
    // -------------------------------------------------------------------------
 
    public static TiffPyramidReader open(Path file) throws IOException {
-      RandomAccessFile raf = new RandomAccessFile(file.toFile(), "r");
-      FileChannel channel = raf.getChannel();
+      ReopeningChannel channel = ReopeningChannel.openReadOnly(file);
       try {
          long fileSize = channel.size();
          Source src = new Source(channel, fileSize);
@@ -346,15 +333,13 @@ public final class TiffPyramidReader implements AutoCloseable {
          }
          int numLevels = planesByIfd.isEmpty() ? 1 : planesByIfd.get(0).numLevels();
 
-         return new TiffPyramidReader(raf, channel, order, type, sizeX, sizeY, sizeZ, sizeC,
+         return new TiffPyramidReader(channel, order, type, sizeX, sizeY, sizeZ, sizeC,
                sizeT, numLevels, byZct, planesByIfd, finalized, deflate, axesKeys, metadataLocs);
       } catch (IOException e) {
          channel.close();
-         raf.close();
          throw e;
       } catch (RuntimeException e) {
          channel.close();
-         raf.close();
          throw e;
       }
    }
@@ -622,12 +607,12 @@ public final class TiffPyramidReader implements AutoCloseable {
     */
    private static final class Source {
       private static final int WINDOW = 16 * 1024;
-      private final FileChannel channel;
+      private final ReopeningChannel channel;
       final long size;
       private byte[] window = new byte[0];
       private long windowPos;
 
-      Source(FileChannel channel, long size) {
+      Source(ReopeningChannel channel, long size) {
          this.channel = channel;
          this.size = size;
       }
@@ -639,10 +624,10 @@ public final class TiffPyramidReader implements AutoCloseable {
                   + " is outside the file");
          }
          if (len > WINDOW) {
-            return ByteBuffer.wrap(TiffUtil.readFully(channel, pos, len));
+            return ByteBuffer.wrap(channel.readFully(pos, len));
          }
          if (pos < windowPos || pos + len > windowPos + window.length) {
-            window = TiffUtil.readFully(channel, pos, Math.min(WINDOW, size - pos));
+            window = channel.readFully(pos, Math.min(WINDOW, size - pos));
             windowPos = pos;
          }
          byte[] out = new byte[(int) len];
@@ -658,23 +643,6 @@ public final class TiffPyramidReader implements AutoCloseable {
          len--;
       }
       return new String(bytes, 0, len, StandardCharsets.UTF_8);
-   }
-
-   /** Read exactly {@code len} bytes at {@code pos}; fails if the range is not inside the file. */
-   private static ByteBuffer read(FileChannel channel, long pos, long len) throws IOException {
-      if (pos < 0 || len < 0 || len > Integer.MAX_VALUE || pos + len > channel.size()) {
-         throw new EOFException("Read of " + len + " bytes at offset " + pos
-               + " is outside the file");
-      }
-      ByteBuffer bb = ByteBuffer.allocate((int) len);
-      while (bb.hasRemaining()) {
-         int n = channel.read(bb, pos + bb.position());
-         if (n < 0) {
-            break;
-         }
-      }
-      bb.rewind();
-      return bb;
    }
 
    // -------------------------------------------------------------------------

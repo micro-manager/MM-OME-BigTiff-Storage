@@ -6,10 +6,8 @@ import org.micromanager.mmomebigtiff.PixelType;
 import org.micromanager.mmomebigtiff.Version;
 
 import java.io.IOException;
-import java.io.RandomAccessFile;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
-import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.ArrayDeque;
@@ -82,8 +80,9 @@ public final class TiledTiffWriter implements AutoCloseable {
    private final double pixelsPerCmX; // 0 = pixel size unknown
    private final double pixelsPerCmY;
 
-   private final RandomAccessFile raf;
-   private final FileChannel channel;
+   // Reads from other threads share this channel with the writer thread; it reopens itself
+   // if an interrupted reader closes it (see ReopeningChannel).
+   private final ReopeningChannel channel;
 
    // Per-level geometry.
    private final long[] levelW;
@@ -158,9 +157,7 @@ public final class TiledTiffWriter implements AutoCloseable {
       this.tileOffsetsArrayPos = new long[numPlanes][this.numLevels];
       this.tileByteCountsArrayPos = new long[numPlanes][this.numLevels];
 
-      this.raf = new RandomAccessFile(file.toFile(), "rw");
-      this.raf.setLength(0);
-      this.channel = raf.getChannel();
+      this.channel = ReopeningChannel.create(file);
       writeAllIfds();
    }
 
@@ -286,7 +283,7 @@ public final class TiledTiffWriter implements AutoCloseable {
          return TiffPixelCodec.fromRawBytes(new byte[TiffPixelCodec.rawByteCount(type, numPixels)],
                type, order, numPixels);
       }
-      byte[] onDisk = TiffUtil.readFully(channel, off, count);
+      byte[] onDisk = channel.readFully(off, count);
       byte[] raw = compression == Compression.DEFLATE
             ? TiffPixelCodec.inflate(onDisk, TiffPixelCodec.rawByteCount(type, numPixels))
             : onDisk;
@@ -328,7 +325,7 @@ public final class TiledTiffWriter implements AutoCloseable {
          patchImageDescription(imageDescEntryLoc, descBytes.length, descOff);
       }
       channel.force(true);
-      raf.setLength(writePos);
+      channel.truncate(writePos);
       finished = true;
    }
 
@@ -376,7 +373,8 @@ public final class TiledTiffWriter implements AutoCloseable {
             }
          }
       } finally {
-         pool.shutdownNow();
+         // Not shutdownNow(): interrupting a thread that is reading would close the file channel.
+         pool.shutdown();
       }
    }
 
@@ -463,16 +461,7 @@ public final class TiledTiffWriter implements AutoCloseable {
 
    @Override
    public synchronized void close() {
-      try {
-         channel.close();
-      } catch (IOException ignore) {
-         // best effort
-      }
-      try {
-         raf.close();
-      } catch (IOException ignore) {
-         // best effort
-      }
+      channel.close();
    }
 
    // -------------------------------------------------------------------------
@@ -623,15 +612,8 @@ public final class TiledTiffWriter implements AutoCloseable {
    // For a 1-tile level, TileOffsets/TileByteCounts are stored inline in the IFD entry's value
    // field; expose those field locations so writeTile can patch them.
    private long readArraySlot(long arrayPos, int tileIndex) throws IOException {
-      ByteBuffer b = ByteBuffer.allocate(8).order(order);
       long pos = arrayPos + (long) tileIndex * 8;
-      while (b.hasRemaining()) {
-         int nread = channel.read(b, pos + b.position());
-         if (nread < 0) {
-            break;
-         }
-      }
-      return b.getLong(0);
+      return ByteBuffer.wrap(channel.readFully(pos, 8)).order(order).getLong(0);
    }
 
    private void checkPlaneLevel(int plane, int level) {
@@ -713,9 +695,7 @@ public final class TiledTiffWriter implements AutoCloseable {
 
    private void writeAt(long pos, ByteBuffer buf) throws IOException {
       buf.rewind();
-      while (buf.hasRemaining()) {
-         pos += channel.write(buf, pos);
-      }
+      channel.writeFully(buf, pos);
    }
 
    /**
