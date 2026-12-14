@@ -710,7 +710,9 @@ public final class TiffPyramidReader implements AutoCloseable {
          ome.sizeX = intAttr(pixels, "SizeX", 0);
          ome.sizeY = intAttr(pixels, "SizeY", 0);
          ome.sizeZ = intAttr(pixels, "SizeZ", 1);
-         ome.sizeC = intAttr(pixels, "SizeC", 1);
+         // OME's SizeC counts samples (3 for one RGB channel); here sizeC counts channel planes.
+         int omeSizeC = intAttr(pixels, "SizeC", 1);
+         ome.sizeC = spp > 1 && omeSizeC % spp == 0 ? omeSizeC / spp : omeSizeC;
          ome.sizeT = intAttr(pixels, "SizeT", 1);
 
          NodeList tds = pixels.getElementsByTagName("TiffData");

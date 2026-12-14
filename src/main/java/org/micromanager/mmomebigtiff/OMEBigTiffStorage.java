@@ -1353,7 +1353,29 @@ public final class OMEBigTiffStorage implements MultiresOMEBigTiffAPI {
             sizeZ, sizeC, sizeT,
             config.isPixelSizeSet() ? config.getPixelSizeX() : 0,
             config.isPixelSizeSet() ? config.getPixelSizeY() : 0,
-            config.getSpatialUnit(), channels, entries);
+            config.getSpatialUnit(),
+            axisScale(DimensionType.SPACE), axisUnit(DimensionType.SPACE),
+            axisScale(DimensionType.TIME), axisUnit(DimensionType.TIME),
+            channels, entries);
+   }
+
+   /** The step given for the axis of this type (z step, time interval), or 0 if none was. */
+   private double axisScale(DimensionType type) {
+      for (AxisInfo a : nonSpatialAxes) {
+         if (a.getType() == type) {
+            return a.isScaleSet() ? a.getScale() : 0;
+         }
+      }
+      return 0;
+   }
+
+   private String axisUnit(DimensionType type) {
+      for (AxisInfo a : nonSpatialAxes) {
+         if (a.getType() == type) {
+            return a.getUnit();
+         }
+      }
+      return null;
    }
 
    /** Synthesize Channel names from string-valued channel positions, if any were used. */
@@ -1420,6 +1442,9 @@ public final class OMEBigTiffStorage implements MultiresOMEBigTiffAPI {
             am.put("type", a.getType().name());
             if (a.getUnit() != null) {
                am.put("unit", a.getUnit());
+            }
+            if (a.isScaleSet()) {
+               am.put("scale", a.getScale());
             }
             if (a.getCount() != null) {
                am.put("count", a.getCount());
@@ -1522,6 +1547,9 @@ public final class OMEBigTiffStorage implements MultiresOMEBigTiffAPI {
                   .type(DimensionType.valueOf(String.valueOf(am.get("type"))));
             if (am.get("unit") != null) {
                b.unit(String.valueOf(am.get("unit")));
+            }
+            if (am.get("scale") instanceof Number) {
+               b.scale(((Number) am.get("scale")).doubleValue());
             }
             if (am.get("count") != null) {
                b.count(((Number) am.get("count")).intValue());
