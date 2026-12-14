@@ -126,6 +126,42 @@ public class DatasetLoadingTest {
    }
 
    @Test
+   void zStepAndIntervalAreOnlyWrittenWhenGiven(@TempDir Path dir) throws Exception {
+      for (boolean calibrated : new boolean[]{false, true}) {
+         AxisInfo.Builder time = AxisInfo.builder("time").type(DimensionType.TIME);
+         AxisInfo.Builder z = AxisInfo.builder("z").type(DimensionType.SPACE);
+         if (calibrated) {
+            time.unit("second").scale(2.5);
+            z.unit("micrometer").scale(0.75);
+         }
+         OMEBigTiffStorageConfig cfg = new OMEBigTiffStorageConfig()
+               .addAxis(time.build()).addAxis(z.build());
+         String name = calibrated ? "zt-calibrated" : "zt-uncalibrated";
+         OMEBigTiffStorage store = new OMEBigTiffStorage(dir.toString(), name, null, cfg);
+         for (int t = 0; t < 2; t++) {
+            for (int s = 0; s < 2; s++) {
+               store.putImage(ramp16(64, t * 2 + s), null, axes("time", t, "z", s),
+                     false, 16, 8, 8);
+            }
+         }
+         store.close();
+         Path file = Paths.get(store.getDiskLocation(), name + ".ome.tif");
+         String content = new String(Files.readAllBytes(file), StandardCharsets.UTF_8);
+         assertEquals(calibrated, content.contains(
+               "PhysicalSizeZ=\"0.75\" PhysicalSizeZUnit=\"\u00b5m\""), name);
+         assertEquals(calibrated, content.contains(
+               "TimeIncrement=\"2.5\" TimeIncrementUnit=\"s\""), name);
+         assertEquals(calibrated, content.contains("PhysicalSizeZ"), name);
+         assertEquals(calibrated, content.contains("TimeIncrement"), name);
+
+         // The descriptor carries the step too, so a reload still knows it.
+         OMEBigTiffStorage re = OMEBigTiffStorage.load(store.getDiskLocation());
+         assertArrayEquals(ramp16(64, 3), (short[]) re.getImage(axes("time", 1, "z", 1)).pix);
+         re.close();
+      }
+   }
+
+   @Test
    void crashedDatasetLoadsFromThePositionFilesAlone(@TempDir Path dir) throws Exception {
       OMEBigTiffStorage store = new OMEBigTiffStorage(dir.toString(), "nosidecar", null,
             new OMEBigTiffStorageConfig()

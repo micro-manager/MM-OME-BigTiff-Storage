@@ -85,6 +85,33 @@ public class RgbRoundTripTest {
    }
 
    @Test
+   void rgbSizeCCountsSamples(@TempDir Path dir) throws Exception {
+      // OME's SizeC is the sum of SamplesPerPixel over the Channels: 3 for one RGB channel.
+      // (tifffile rejects the OME-XML of a multi-plane RGB file that says SizeC="1".)
+      OMEBigTiffStorageConfig cfg = new OMEBigTiffStorageConfig()
+            .addAxis(AxisInfo.builder("time").type(DimensionType.TIME).build());
+      OMEBigTiffStorage store = new OMEBigTiffStorage(dir.toString(), "rgbt", null, cfg);
+      int w = 16;
+      int h = 8;
+      for (int t = 0; t < 3; t++) {
+         store.putImage(bgra(w, h, t), null, axes(t), true, 8, h, w);
+      }
+      store.close();
+      String content = new String(java.nio.file.Files.readAllBytes(
+            java.nio.file.Paths.get(store.getDiskLocation(), "rgbt.ome.tif")),
+            java.nio.charset.StandardCharsets.ISO_8859_1);
+      assertTrue(content.contains("SizeC=\"3\" SizeT=\"3\""), "SizeC is not 3");
+      assertTrue(content.contains("SamplesPerPixel=\"3\""));
+      assertEquals(1, content.split("<Channel ", -1).length - 1, "one Channel element");
+
+      OMEBigTiffStorage re = OMEBigTiffStorage.load(store.getDiskLocation());
+      for (int t = 0; t < 3; t++) {
+         assertArrayEquals(expectedRgb(w, h, t), (byte[]) re.getImage(axes(t)).pix);
+      }
+      re.close();
+   }
+
+   @Test
    void rgb8PyramidPerChannelAverage(@TempDir Path dir) {
       OMEBigTiffStorageConfig cfg = new OMEBigTiffStorageConfig()
             .numResolutionLevels(2)
