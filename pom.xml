@@ -7,7 +7,7 @@
 
   <groupId>org.micro-manager</groupId>
   <artifactId>MM-OME-BigTiff-Storage</artifactId>
-  <version>0.4.0-SNAPSHOT</version>
+  <version>0.4.0</version>
   <packaging>jar</packaging>
 
   <name>MM-OME-BigTiff-Storage</name>
@@ -43,8 +43,12 @@
 
   <properties>
     <!-- Target Java 8 so the jar is usable from the Micro-Manager build (which is Java 8).
-         source/target (rather than release) so the project also builds under a JDK 8 toolchain.
-         The source uses no Java 9+ APIs, and the only dependency (jackson) is Java 8 bytecode. -->
+         source/target so the project builds under a JDK 8 toolchain. Under JDK 9 and later
+         that is not enough: the compiler then links against the newer class library, and the
+         jar ends up calling methods that Java 8 does not have (ByteBuffer.flip() and others
+         returning ByteBuffer; 0.3.0 was released that way and can not read data on Java 8).
+         The java8-api profile below adds the release option there, which compiles against
+         the Java 8 API. The only dependency (jackson) is Java 8 bytecode. -->
     <maven.compiler.source>1.8</maven.compiler.source>
     <maven.compiler.target>1.8</maven.compiler.target>
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
@@ -124,6 +128,18 @@
     ordinary `mvn package` / `mvn install` builds don't require a GPG key.
   -->
   <profiles>
+    <!-- JDK 9 and later: compile against the Java 8 API, not that of the JDK in use (see the
+         comment at maven.compiler.source). JDK 8 does not know this option, and does not
+         need it. -->
+    <profile>
+      <id>java8-api</id>
+      <activation>
+        <jdk>[9,)</jdk>
+      </activation>
+      <properties>
+        <maven.compiler.release>8</maven.compiler.release>
+      </properties>
+    </profile>
     <profile>
       <id>release</id>
       <build>
