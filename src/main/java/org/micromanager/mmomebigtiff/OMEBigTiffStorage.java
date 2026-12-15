@@ -307,7 +307,7 @@ public final class OMEBigTiffStorage implements MultiresOMEBigTiffAPI {
             recordPlaneMapping(posIndex, zct);
             perImageMeta.append(axesKey, sidecarLine);
             appendedMeta.add(axesKey);
-         } catch (Exception e) {
+         } catch (Throwable e) {
             // The image never reached the disk: stop advertising it (unless an earlier image
             // with the same axes did).
             if (!appendedMeta.contains(axesKey)) {
@@ -1037,9 +1037,10 @@ public final class OMEBigTiffStorage implements MultiresOMEBigTiffAPI {
       FutureTask<Void> ft = new FutureTask<>(() -> {
          try {
             return task.call();
-         } catch (Exception e) {
+         } catch (Throwable e) { // an Error too: see asException
             if (writingException == null) {
-               writingException = e; // keep the first failure; later ones are consequences
+               // keep the first failure; later ones are consequences
+               writingException = asException(e);
             }
             throw e;
          }
@@ -1060,6 +1061,17 @@ public final class OMEBigTiffStorage implements MultiresOMEBigTiffAPI {
       return ft;
    }
 
+   /**
+    * A failed write as {@link #checkForWritingException} reports it. An {@link Error} (a
+    * linkage error from a jar built for another Java version, an out-of-memory error) is a
+    * failed write like any other: wrapped, so that it is reported and not lost with the
+    * writer thread's task.
+    */
+   private static Exception asException(Throwable failure) {
+      return failure instanceof Exception ? (Exception) failure
+            : new RuntimeException("Writing failed: " + failure, failure);
+   }
+
    /** The result of work handed to the encoder threads, with its failure unwrapped. */
    private static <T> T await(Future<T> prepared) throws Exception {
       try {
@@ -1068,6 +1080,9 @@ public final class OMEBigTiffStorage implements MultiresOMEBigTiffAPI {
          Throwable cause = e.getCause();
          if (cause instanceof Exception) {
             throw (Exception) cause;
+         }
+         if (cause instanceof Error) {
+            throw (Error) cause;
          }
          throw e;
       }
