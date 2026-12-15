@@ -23,6 +23,7 @@ public final class AxisInfo {
    private final DimensionType type;
    private final String unit;
    private final double scale;
+   private final boolean scaleSet;
    private final Integer count;          // null = grow dynamically as images arrive
    private final List<Channel> channels; // only meaningful for a CHANNEL axis; may be null
 
@@ -34,6 +35,7 @@ public final class AxisInfo {
       this.type = b.type == null ? DimensionType.OTHER : b.type;
       this.unit = b.unit;
       this.scale = b.scale;
+      this.scaleSet = b.scaleSet;
       this.count = b.count;
       this.channels = b.channels == null ? null : Collections.unmodifiableList(b.channels);
    }
@@ -52,6 +54,14 @@ public final class AxisInfo {
 
    public double getScale() {
       return scale;
+   }
+
+   /**
+    * Whether a scale was given. Only then is it written to the OME-XML (as {@code PhysicalSizeZ}
+    * for a z axis, {@code TimeIncrement} for a time axis); otherwise the axis is uncalibrated.
+    */
+   public boolean isScaleSet() {
+      return scaleSet;
    }
 
    public Integer getCount() {
@@ -80,6 +90,7 @@ public final class AxisInfo {
       private DimensionType type;
       private String unit;
       private double scale = 1.0;
+      private boolean scaleSet;
       private Integer count;
       private List<Channel> channels;
 
@@ -100,6 +111,7 @@ public final class AxisInfo {
       /** Physical size represented by one step along this axis (e.g. micrometers per z slice). */
       public Builder scale(double scale) {
          this.scale = scale;
+         this.scaleSet = true;
          return this;
       }
 

@@ -46,21 +46,30 @@ public final class OmeXmlBuilder {
     * @param physX        physical pixel size along x
     * @param physY        physical pixel size along y
     * @param unit         physical unit (mapped to an OME UnitsLength value)
+    * @param physZ        z step, or &lt;= 0 if unknown (PhysicalSizeZ is then omitted)
+    * @param zUnit        unit of {@code physZ}; null means the same as {@code unit}
+    * @param timeIncrement time between time points, or &lt;= 0 if unknown (omitted)
+    * @param timeUnit     unit of {@code timeIncrement} (mapped to an OME UnitsTime value);
+    *                     null means seconds
     * @param channels     optional per-channel descriptions (may be null/short; padded generically)
     * @param planes       one entry per written full-resolution plane
     */
    public static String build(String imageName, PixelType type, int significantBits,
                               int sizeX, int sizeY, int sizeZ, int sizeC, int sizeT,
                               double physX, double physY, String unit,
+                              double physZ, String zUnit,
+                              double timeIncrement, String timeUnit,
                               List<Channel> channels, List<PlaneEntry> planes) {
       String omeUnit = omeUnit(unit);
       int sigBits = significantBits > 0 ? significantBits : type.bitDepth();
       boolean rgb = type.isRgb();
-      // For RGB the three colour samples live in a single OME Channel, so SizeC is 1 regardless of
-      // any channel axis; a colour acquisition has no separate C dimension.
-      if (rgb) {
-         sizeC = 1;
-      }
+      int samplesPerPixel = type.samplesPerPixel();
+      // For RGB the three colour samples live in a single OME Channel; a colour acquisition has no
+      // separate C dimension, so there is one Channel element regardless of any channel axis.
+      int numChannels = rgb ? 1 : sizeC;
+      // OME's SizeC counts samples, not Channel elements: it is the sum of SamplesPerPixel over
+      // all Channels (3 for RGB). The plane count is SizeZ * SizeT * (number of Channels).
+      int omeSizeC = numChannels * samplesPerPixel;
       StringBuilder sb = new StringBuilder(2048);
       sb.append("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
       sb.append("<OME xmlns=\"").append(Version.OME_NS).append("\" ")
@@ -72,7 +81,7 @@ public final class OmeXmlBuilder {
             .append(type.omeType()).append("\" Interleaved=\"").append(rgb ? "true" : "false")
             .append("\" SignificantBits=\"").append(sigBits).append("\" ")
             .append("SizeX=\"").append(sizeX).append("\" SizeY=\"").append(sizeY).append("\" ")
-            .append("SizeZ=\"").append(sizeZ).append("\" SizeC=\"").append(sizeC).append("\" ")
+            .append("SizeZ=\"").append(sizeZ).append("\" SizeC=\"").append(omeSizeC).append("\" ")
             .append("SizeT=\"").append(sizeT).append("\"");
       if (physX > 0) {
          sb.append(" PhysicalSizeX=\"").append(physX).append("\" PhysicalSizeXUnit=\"")
@@ -82,10 +91,17 @@ public final class OmeXmlBuilder {
          sb.append(" PhysicalSizeY=\"").append(physY).append("\" PhysicalSizeYUnit=\"")
                .append(omeUnit).append("\"");
       }
+      if (physZ > 0 && !Double.isInfinite(physZ)) {
+         sb.append(" PhysicalSizeZ=\"").append(physZ).append("\" PhysicalSizeZUnit=\"")
+               .append(esc(zUnit == null ? omeUnit : omeUnit(zUnit))).append("\"");
+      }
+      if (timeIncrement > 0 && !Double.isInfinite(timeIncrement)) {
+         sb.append(" TimeIncrement=\"").append(timeIncrement).append("\" TimeIncrementUnit=\"")
+               .append(esc(omeTimeUnit(timeUnit))).append("\"");
+      }
       sb.append(">\n");
 
-      int samplesPerPixel = type.samplesPerPixel();
-      for (int c = 0; c < sizeC; c++) {
+      for (int c = 0; c < numChannels; c++) {
          // RGB: a single Channel carries all three samples (channels list, if any, is ignored).
          Channel ch = !rgb && channels != null && c < channels.size() ? channels.get(c) : null;
          sb.append("      <Channel ID=\"Channel:0:").append(c).append("\" SamplesPerPixel=\"")
@@ -140,6 +156,40 @@ public final class OmeXmlBuilder {
          case "millimetre":
          case "mm":
             return "mm";
+         default:
+            return unit;
+      }
+   }
+
+   /** Map a friendly unit name to an OME {@code UnitsTime} enumeration value. */
+   private static String omeTimeUnit(String unit) {
+      if (unit == null) {
+         return "s";
+      }
+      switch (unit.toLowerCase()) {
+         case "second":
+         case "seconds":
+         case "sec":
+         case "s":
+            return "s";
+         case "millisecond":
+         case "milliseconds":
+         case "msec":
+         case "ms":
+            return "ms";
+         case "microsecond":
+         case "microseconds":
+         case "us":
+         case "µs":
+            return "µs";
+         case "minute":
+         case "minutes":
+         case "min":
+            return "min";
+         case "hour":
+         case "hours":
+         case "h":
+            return "h";
          default:
             return unit;
       }
